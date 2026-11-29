@@ -860,6 +860,43 @@ one (57.0 against 58.7 requests a step); at 100 calls per GPU it is 42, because 
 - **Memory:** BLIS's grows with the run. At 1,024 GPUs it needs 8x augur's on SWE-bench, and on ShareGPT more than
   this 125 GB host allows.
 
+**Scale study** (2026-11-29, `speed.py` at production load as above, on a quiet host: load 1-2 before each run).
+One augur process and BLIS run on 2 threads (cores 2-3); 16 workers (Parallel workers, below) run on cores 0-18.
+Median of 3 runs (one at 4,096 and 16,384 GPUs); runs spread 1-3%. Wall s / CPU s / peak memory GB. Memory is peak
+RSS for one process and BLIS, and summed PSS sampled every 2 s for workers; a run is stopped past 100 GB.
+With 16 workers the request CSV is byte-identical to one process at 256 GPUs on both workloads. This supersedes the
+one-run table above.
+
+| Workload | GPUs | augur, 1 process | augur, 16 workers | BLIS |
+| --- | --- | --- | --- | --- |
+| ShareGPT | 16 | 24 / 26 / 1.4 | 9 / 43 / 1.7 | 4 / 4 / 0.6 |
+| | 64 | 72 / 74 / 1.6 | 15 / 110 / 2.0 | 16 / 16 / 2.7 |
+| | 256 | 297 / 300 / 2.4 | 40 / 417 / 3.7 | 97 / 95 / 22.0 |
+| | 1,024 | 1,365 / 1,361 / 5.7 | 147 / 1,772 / 10.2 | stopped at 100 GB after 319 s |
+| | 4,096 | not run | 634 / 7,986 / 34.7 | not run |
+| | 16,384 | not run | stopped at 101 GB after 481 s | not run |
+| SWE-bench | 16 | 27 / 27 / 1.4 | 17 / 74 / 1.7 | 6 / 6 / 0.5 |
+| | 64 | 82 / 84 / 1.6 | 48 / 317 / 2.0 | 27 / 27 / 2.0 |
+| | 256 | 336 / 336 / 2.0 | 137 / 1,168 / 3.4 | 150 / 150 / 10.6 |
+| | 1,024 | 1,757 / 1,759 / 3.7 | 386 / 3,337 / 7.1 | 1,387 / 1,354 / 62.0 |
+| | 4,096 | not run | 1,313 / 10,541 / 21.2 | stopped at 101 GB after 770 s |
+| | 16,384 | not run | 6,896 / 52,005 / 76.0 | not run |
+
+- **Wall time:** 16 workers finish before BLIS from 64 GPUs on ShareGPT and from 256 on SWE-bench; at 1,024 GPUs on
+  SWE-bench, 386 s against 1,387 s. BLIS wins at 16 GPUs, where augur's start-up weighs most, and at 64 on SWE-bench.
+- **CPU:** BLIS spends 1.3-7x less CPU than one augur process (1.3x on SWE-bench at 1,024 GPUs). Workers cut wall
+  time 2.5-9.3x over one process at 256-1,024 GPUs for 1.3-3.5x its CPU; at 1,024 GPUs a step costs 1.3x
+  (ShareGPT) and 1.9x (SWE-bench) the CPU of one process.
+- **Memory:** BLIS's grows faster than the cluster (SWE-bench: 0.5, 2.0, 10.6, 62 GB from 16 to 1,024 GPUs), and it
+  passes 100 GB on ShareGPT at 1,024 GPUs and on SWE-bench at 4,096. augur on one process needs 3.7-5.7 GB at
+  1,024. 16 workers need about twice that, so ShareGPT at 16,384 GPUs (about 140 GB from the 4,096 run) does not fit
+  this 125 GB host; SWE-bench at 16,384 does, in 76 GB and 1 h 55 min.
+- **Start-up** (one call; wall / CPU s): 16 GPUs 8.9 / 9.9 on one process, 7.0 / 13.9 with 16 workers; 1,024 GPUs
+  16 / 18.5 and 7.7 / 24.5; 16,384 GPUs 127 / 127 and 18.8 / 184.
+- **Caveats:** at 16-64 GPUs summed PSS of a one-process run read up to 0.5 GB above its RSS, so small one-process
+  figures may be low (they agree within 10% from 256 GPUs). BLIS uses its own latency model, so its step counts
+  differ from augur's.
+
 Where augur's time goes at 1,024 GPUs (pyinstrument, % of the run after start-up, ShareGPT / SWE-bench):
 
 | Part | ShareGPT | SWE-bench |
@@ -968,8 +1005,8 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   - Peak RSS at 1,024 GPUs fell from 8.7 to 5.9 GB.
 - **Per request in flight:** about 26 KB. vLLM's own copy of each prompt is about a quarter of that and is left
   alone.
-- **Projection:** about 78 GB at 16,384 GPUs, inside this 125 GB host. That is a linear projection; a 4,096-GPU run
-  (about 110 min) has not been done.
+- **Projection:** about 78 GB at 16,384 GPUs, inside this 125 GB host. The scale study (above) ran SWE-bench at
+  16,384 GPUs with 16 workers in 76 GB; ShareGPT with 16 workers did not fit.
 
 **Compiling vLLM's scheduler with Cython** (2026-11-26, tried and not adopted).
 - **What was compiled:** copies of eight unchanged vLLM modules (scheduler, async scheduler, KV cache manager and
