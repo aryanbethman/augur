@@ -198,10 +198,12 @@ def child(extra: str, window_ns: int, argv: list[str]) -> int:
         r = run(self)
         cpu["loop_end"] = time.process_time()
         return r
-    cli._build_engines, Coordinator.run = build_agg, timed_run
+    one = "--workers" not in argv or int(argv[argv.index("--workers") + 1]) == 1  # workers build their own engines
+    if one:
+        cli._build_engines, Coordinator.run = build_agg, timed_run
     rc = cli.main(argv)
     json.dump(dict(cpu, engines=[[e.engine_id, e.step_log.n, e.step_log.busy, e.step_log.win, e.step_log.reqs]
-                                 for e in engines]), open(extra, "w"))
+                                 for e in engines] if one else []), open(extra, "w"))
     return rc
 
 
@@ -210,7 +212,19 @@ def _load() -> float:
         return float(f.read().split()[0])
 
 
-def _cmd(sim: str, out: str, m: dict, startup: bool = False, count: bool = False) -> tuple[list[str], dict, str]:
+def _pss_kb(sid: int) -> int:
+    """Summed proportional set size of the processes in session ``sid``."""
+    tot = 0
+    for pid in subprocess.run(["ps", "-o", "pid=", "--sid", str(sid)], capture_output=True, text=True).stdout.split():
+        try:
+            with open(f"/proc/{pid}/smaps_rollup") as f:
+                tot += sum(int(l.split()[1]) for l in f if l.startswith("Pss:"))
+        except OSError:  # exited since ps
+            pass
+    return tot
+
+
+def _cmd(sim: str, out: str, m: dict, startup: bool = False, count: bool = False, workers: int = 1) -> tuple[list[str], dict, str]:
     """The command, its extra environment and where its result goes."""
     n = m["gpus"]
     if sim == "augur":
@@ -219,7 +233,7 @@ def _cmd(sim: str, out: str, m: dict, startup: bool = False, count: bool = False
              "--max-num-seqs", str(SEQS), "--max-num-batched-tokens", str(BATCHED), "--max-model-len",
              str(m["max_model_len"]), "--no-prefix-caching", "--no-async-scheduling", "--step-cpu-us", "2000",
              "--no-recorded-outputs", "--filler-vocab", "150000", "--quiet", "--workload", f"{out}/wl.jsonl",
-             "--output", "/dev/null"] + (["--num-entries", "1"] if startup else [])  # the request CSV is ~7 KB a call
+             "--output", "/dev/null"] + (["--num-entries", "1"] if startup else []) + (["--workers", str(workers)] if workers > 1 else [])  # the request CSV is ~7 KB a call
         return c, {"VLLM_LOGGING_LEVEL": "ERROR", "PYTHONPATH": os.getcwd()}, f"{out}/augur.csv"
     # blis: the plain patched binary (its own latency model); blis-pipe: a build whose engines share one pricer process
     # (blis-ext starts one per engine, 1.2 GB each) and that counts steps (BLIS_STEP_COUNT_FILE)
@@ -246,19 +260,22 @@ def run(a) -> int:
         subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, check=True)
         print(a.sim, "steps", open(f).read().strip())
         return 0
-    cmd, env, res = _cmd(a.sim, a.out, m, a.startup)
+    cmd, env, res = _cmd(a.sim, a.out, m, a.startup, workers=a.workers)
+    if a.csv:  # augur's request CSV, to compare runs byte for byte (it is ~7 KB a call)
+        cmd[cmd.index("/dev/null")] = a.csv
     tfile = os.path.join(a.out, f"time_{a.sim}.txt")
     full = ["taskset", "-c", a.cores, "/usr/bin/time", "-v", "-o", tfile] + cmd
     l0, t0 = _load(), time.time()
     p = subprocess.Popen(full, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          start_new_session=True)
-    while True:  # watch the resident memory of the whole process group: BLIS's grows with the GPUs
+    peak_kb = 0
+    while True:  # watch the memory of the whole process group (PSS: workers share pages): BLIS's grows with the GPUs
         try:
-            p.stdout_s, p.stderr_s = p.communicate(timeout=5)
+            p.stdout_s, p.stderr_s = p.communicate(timeout=2)
             break
         except subprocess.TimeoutExpired:
-            kb = sum(int(x) for x in subprocess.run(["ps", "-o", "rss=", "--sid", str(p.pid)], capture_output=True,
-                                                    text=True).stdout.split())
+            kb = _pss_kb(p.pid)
+            peak_kb = max(peak_kb, kb)
             if kb / 2**20 > a.max_rss_gb:
                 os.killpg(p.pid, 9)
                 p.communicate()
@@ -293,21 +310,23 @@ def run(a) -> int:
         prss = float(re.search(r"Maximum resident set size \(kbytes\): (\d+)", pt).group(1))
         os.remove(pf)
     r = dict(sim=a.sim + ("-startup" if a.startup else ""), kind=m["kind"], gpus=m["gpus"], rep=a.rep, cores=a.cores, calls=m["calls"], wall_s=elapsed,
-             user_s=user, sys_s=sysc, pricer_cpu_s=pcpu, cpu_s=user + sysc + pcpu, rss_mb=(rss + prss) / 1024, pricer_rss_mb=prss / 1024, load_before=l0, load_after=l1)
+             user_s=user, sys_s=sysc, pricer_cpu_s=pcpu, cpu_s=user + sysc + pcpu, rss_mb=(rss + prss) / 1024, workers=a.workers, pss_peak_mb=peak_kb / 1024,
+             mem_mb=peak_kb / 1024 if a.workers > 1 else (rss + prss) / 1024, pricer_rss_mb=prss / 1024, load_before=l0, load_after=l1)
     if a.sim == "augur":
         s = json.loads(p.stdout[p.stdout.index("{"):p.stdout.rindex("}") + 1]) if "{" in p.stdout else {}
         r["steps"], r["sim_s"] = s.get("steps"), s.get("sim_seconds")
         r["augur_wall_s"] = s.get("wall_s")
         r["done"] = s.get("calls")
         x = json.load(open(os.path.join(a.out, "augur_extra.json")))
-        es = [e for e in x["engines"] if e[1]]
-        T, W = r["sim_s"] * 1e9, min(m["last_arrival_ns"], r["sim_s"] * 1e9)
-        b = [e[2] / T for e in es] + [0.0] * (m["gpus"] - len(es))  # an engine that never stepped is idle
-        r["busy_mean"], r["busy_min"] = statistics.fmean(b), min(b)
-        bw = [e[3] / W for e in es] + [0.0] * (m["gpus"] - len(es))
-        r["busy_win_mean"], r["busy_win_min"] = statistics.fmean(bw), min(bw)  # up to the last arrival
-        r["batch_mean"] = sum(e[4] for e in es) / max(sum(e[1] for e in es), 1)
-        if not a.startup:
+        if x["engines"]:  # not with workers: their engines are not in this process
+            es = [e for e in x["engines"] if e[1]]
+            T, W = r["sim_s"] * 1e9, min(m["last_arrival_ns"], r["sim_s"] * 1e9)
+            b = [e[2] / T for e in es] + [0.0] * (m["gpus"] - len(es))  # an engine that never stepped is idle
+            r["busy_mean"], r["busy_min"] = statistics.fmean(b), min(b)
+            bw = [e[3] / W for e in es] + [0.0] * (m["gpus"] - len(es))
+            r["busy_win_mean"], r["busy_win_min"] = statistics.fmean(bw), min(bw)  # up to the last arrival
+            r["batch_mean"] = sum(e[4] for e in es) / max(sum(e[1] for e in es), 1)
+        if not a.startup and a.workers == 1:  # with workers the loop's CPU is not the main process's alone
             r["startup_cpu_s"], r["steady_cpu_s"] = x["loop_start"], x["loop_end"] - x["loop_start"]
             r["steady_steps_per_cpu_s"] = r["steps"] / r["steady_cpu_s"]
     else:
@@ -340,17 +359,18 @@ def table(a) -> int:
         if "killed_rss_gb" in r:
             print(r["kind"], r["gpus"], r["sim"], f"killed at {r['killed_rss_gb']:.0f} GB resident after {r['elapsed_s']:.0f} s")
         else:
-            groups.setdefault((r["kind"], r["gpus"], r["sim"]), []).append(r)
+            w = r.get("workers", 1)
+            groups.setdefault((r["kind"], r["gpus"], r["sim"] + (f"/w{w}" if w > 1 else "")), []).append(r)
 
     def ms(xs, f="{:.1f}"):
         return f.format(statistics.median(xs)) + (f" ({f.format(min(xs))}-{f.format(max(xs))})" if len(xs) > 1 else "") if xs else "-"
 
     def col(rs, k, f="{:.1f}"):
         return ms([r[k] for r in rs if r.get(k) is not None], f)
-    print("workload gpus sim n | wall s | cpu s | startup/steady cpu s | rss MB | sim s | busy mean/min | batch | steps | steps/cpu-s | steady steps/cpu-s | load before..after")
+    print("workload gpus sim n | wall s | cpu s | startup/steady cpu s | mem MB (RSS; PSS with workers) | sim s | busy mean/min | batch | steps | steps/cpu-s | steady steps/cpu-s | load before..after")
     for (k, n, s), rs in sorted(groups.items()):
         print(k, n, s, len(rs), "|", col(rs, "wall_s"), "|", col(rs, "cpu_s"), "|",
-              col(rs, "startup_cpu_s"), "/", col(rs, "steady_cpu_s"), "|", col(rs, "rss_mb", "{:.0f}"), "|", col(rs, "sim_s"), "|",
+              col(rs, "startup_cpu_s"), "/", col(rs, "steady_cpu_s"), "|", ms([r.get("mem_mb", r["rss_mb"]) for r in rs], "{:.0f}"), "|", col(rs, "sim_s"), "|",
               col(rs, "busy_mean", "{:.2f}"), "/", col(rs, "busy_min", "{:.2f}"), "|", col(rs, "batch_mean"), "|",
               col(rs, "steps", "{:.0f}"), "|",
               ms([r["steps"] / r["cpu_s"] for r in rs if r.get("steps")], "{:.0f}"), "|", col(rs, "steady_steps_per_cpu_s", "{:.0f}"), "|",
@@ -486,10 +506,12 @@ def main(argv=None) -> int:
     r.add_argument("--sim", choices=("augur", "blis", "blis-pipe"), required=True)
     r.add_argument("--cores", default="4,5")
     r.add_argument("--rep", type=int, default=0)
+    r.add_argument("--workers", type=int, default=1, help="augur: --workers N (give --cores 0-18 to use every core)")
     r.add_argument("--results", default=None)
     r.add_argument("--max-rss-gb", type=float, default=80, help="kill the run past this resident memory (all its processes)")
     r.add_argument("--no-count", action="store_true", help="BLIS: skip the untimed step-counting run after the timed one")
     r.add_argument("--count", action="store_true", help="BLIS only, untimed: count its steps into OUT/steps_SIM.txt")
+    r.add_argument("--csv", default=None, help="augur: write the request CSV here (default: not written)")
     r.add_argument("--startup", action="store_true", help="augur on its first entry only: the fixed cost of import and engine setup")
     t = sub.add_parser("table")
     t.add_argument("files", nargs="+")
