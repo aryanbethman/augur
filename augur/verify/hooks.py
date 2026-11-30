@@ -14,6 +14,8 @@ decision is still vLLM's. Set ``AUGUR_STEP_LOG=<path>``; each process writes
      "pre": [rid...]}
     {"ev": "upd",   "t": ns, "k": step, "out": {rid: n}, "fin": [rid...], "left": n,
      "jobs": [id...], "recv": [rid...], "xfer": {"load": [bytes, s, n], "store": [...]}}
+    {"ev": "grammar", "t": ns, "rid": ..., "dur": ns}   (a real server: the pool thread compiled a structured-output
+     request's grammar from ``t`` for ``dur``; this and the request's schedule are all replay needs of it)
 
 (the last three only when the KV connector's worker reported something). A DP rank of a real server (vLLM's
 DPEngineCoreProc, MoE models) also writes one record per loop iteration, dummy forwards included, as augur's own DP
@@ -37,6 +39,7 @@ import multiprocessing
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -83,8 +86,25 @@ class _LoggingMixin:
         super().__init__(*args, **kwargs)
         rank = _dp_rank_of_process()
         self._engine_tag = NEXT_ENGINE_TAG if rank is None else rank
+        if hasattr(self.structured_output_manager, "_create_grammar"):
+            self._time_grammar_compiles(self.structured_output_manager)
         if rank is not None and os.environ.get("AUGUR_STEP_LOG"):
             _log_dp_rounds()
+
+    def _time_grammar_compiles(self, manager) -> None:
+        """Log each grammar compile the manager's pool runs (a real server's; augur compiles on the host at once and
+        prices the wait itself, so its pool is not timed)."""
+        create = manager._create_grammar
+
+        def timed(request):
+            t = CLOCK("grammar")
+            try:
+                return create(request)
+            finally:
+                log = self._logger()
+                if log and isinstance(manager.executor, ThreadPoolExecutor):
+                    log.write({"ev": "grammar", "t": t, "rid": request.request_id, "dur": CLOCK("grammar") - t})
+        manager._create_grammar = timed
 
     def _logger(self) -> _StepLog | None:
         if self._log is None:

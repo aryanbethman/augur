@@ -15,6 +15,10 @@ Every line is either a flat request or an agentic session (it has
   request, so that tail never hits the cache (the fork leaves it unhashed).
   ``output_tok_ids`` are what the simulated model emits; past them, unique ids.  A call whose outputs
   are all recorded is ``recorded``: ngram speculation then verifies its drafts against them.
+* ``structured_outputs`` (optional): a request's structured-output constraint as vLLM's StructuredOutputsParams takes
+  it, e.g. ``{"json": {...schema...}}``, ``{"regex": ...}``, ``{"choice": [...]}`` or ``{"grammar": ...}``. The call
+  then ends at the grammar's stop token as in vLLM, so ``output_toks`` is its ``max_tokens`` (a bound), and recorded
+  outputs may be shorter than it.
 
 The file is streamed: sessions are read in arrival order, and a session's
 calls are kept only until the session ends.
@@ -51,6 +55,7 @@ class Call:
     priority: int = 0  # vLLM request priority (only --scheduling-policy priority looks at it)
     recorded: bool = False  # output_ids are all recorded ids (none is filler): speculation can verify against them
     arrival_time: float | None = None  # replay only: the logged Request.arrival_time (real vLLM stamps the wall clock)
+    structured: dict | None = None  # vLLM StructuredOutputsParams kwargs (json | regex | choice | grammar | json_object | structural_tag)
 
 
 @dataclass
@@ -239,14 +244,18 @@ class Workload:
         if shift:
             rec_out = [(t + shift) % REPLICA_VOCAB for t in rec_out]
         rec_out = self._generated.get(call_id, rec_out)[:n_out]
-        recorded = n_out > 0 and len(rec_out) == n_out
+        structured = d.get("structured_outputs")
+        if structured is not None and not isinstance(structured, dict):
+            raise ValueError(f"{call_id}: structured_outputs must be an object like {{\"json\": {{...}}}}, got {structured!r}")
+        recorded = n_out > 0 and (len(rec_out) == n_out or bool(structured and rec_out))
         if not rec_out and n_out:
             rec_out = self._filler.lazy(n_out, call_id + "/out")
-        elif len(rec_out) < n_out:
+        elif len(rec_out) < n_out and not (structured and rec_out):
             rec_out += self._filler.ids(n_out - len(rec_out), call_id + "/out")
         return Call(call_id=call_id, session_id=session_id, index=index, arrival_ns=arrival_ns,
                     prompt_ids=rec_in, output_toks=n_out, output_ids=rec_out, recorded=recorded,
-                    tool_wait_ns=int(d.get("tool_duration_ns", 0) or 0), priority=int(d.get("priority", 0) or 0))
+                    tool_wait_ns=int(d.get("tool_duration_ns", 0) or 0), priority=int(d.get("priority", 0) or 0),
+                    structured=structured)
 
     def next_call(self, s: Session, arrival_ns: int) -> Call:
         i = s.next_index

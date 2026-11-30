@@ -12,6 +12,8 @@ import sys
 from augur.cost import parse_class_scales
 from augur.cost.profiles import default_fork
 from augur.cost.tables import GPU_FACTS, gpu_mem_bw_gbps, measured_reserve_gib, profile_vllm_memory
+from augur.sim.grammar import (GRAMMAR_COMPILE_MS, GRAMMAR_HIT_MS, GRAMMAR_INIT_MS, GRAMMAR_STEP_US,
+                               StructuredOutputsError)
 from augur.sim.router import ROUTERS, make_router
 
 
@@ -287,6 +289,26 @@ def _parser() -> argparse.ArgumentParser:
                         "decode=0.99,mixed=1.03. Ignored with --replay-durations")
     p.add_argument("--step-cpu-per-request-us", type=float, default=0.0,
                    help="vLLM's per-step CPU time per scheduled request")
+    p.add_argument("--structured-outputs", action="store_true",
+                   help="serve the workload's structured-output constraints (a call's `structured_outputs`: json, "
+                        "regex, choice, grammar) through vLLM's own xgrammar path: requests wait for their grammar "
+                        "to compile, each step builds the grammar bitmasks, and a call ends at its grammar's stop "
+                        "token or its output_toks. Not with --workers, --dp, prefill/decode engines or speculative "
+                        "decoding")
+    p.add_argument("--tokenizer", default=None,
+                   help="with --structured-outputs: the tokenizer (and generation config) xgrammar compiles against, "
+                        "a local directory or a model in the local Hugging Face cache (default: --model)")
+    p.add_argument("--grammar-compile-ms", type=float, default=GRAMMAR_COMPILE_MS,
+                   help="with --structured-outputs: time to compile a grammar the first time (a request waits that "
+                        "long, off the engine's step loop); with --replay-durations the log says when it was ready")
+    p.add_argument("--grammar-cache-hit-ms", type=float, default=GRAMMAR_HIT_MS,
+                   help="with --structured-outputs: the same for a grammar xgrammar's compiler has cached")
+    p.add_argument("--grammar-init-ms", type=float, default=GRAMMAR_INIT_MS,
+                   help="with --structured-outputs: extra time for the engine's first grammar (builds the "
+                        "tokenizer tables; a server pays it once, at its first structured request)")
+    p.add_argument("--grammar-step-us", type=float, default=GRAMMAR_STEP_US,
+                   help="with --structured-outputs: per-step CPU time for each request sampling under a grammar "
+                        "(bitmask fill and FSM advance), on the engine's step like --step-cpu-us")
     p.add_argument("--filler-vocab", type=int, default=None,
                    help="fill unrecorded prompt tokens with in-vocabulary ids below this (match augur.verify.client runs)")
     p.add_argument("--no-recorded-outputs", action="store_true",
@@ -496,8 +518,13 @@ def _build_engines(a, spec, cost, replay_costs, topology, ids=None) -> list:
             e.ctx.cpu_fixed_ns = int(a.step_cpu_us * 1e3)
             e.ctx.cpu_per_request_ns = int(a.step_cpu_per_request_us * 1e3)
             e.ctx.spec_ns_per_request = int(a.spec_us_per_request * 1e3)
+            e.ctx.grammar_step_ns = int(a.grammar_step_us * 1e3)
             e.ctx.step_time_scale = a.step_time_scale
             e.ctx.class_scales = class_scales
+    for e in engines:  # a replay takes when a grammar was ready from the log (SimEngine.grammar_ready_ns)
+        e.ctx.grammar_compile_ns = int(a.grammar_compile_ms * 1e6)
+        e.ctx.grammar_hit_ns = int(a.grammar_cache_hit_ms * 1e6)
+        e.ctx.grammar_init_ns = int(a.grammar_init_ms * 1e6)
     if a.step_log:
         for e in engines:
             e.step_log = []
@@ -562,6 +589,13 @@ def main(argv: list[str] | None = None) -> int:
     if bool(a.prefill_engines) != bool(a.decode_engines):
         print("augur: PD needs both --prefill-engines and --decode-engines", file=sys.stderr)
         return 2
+    if a.structured_outputs:
+        for flag, used in (("--workers", a.workers > 1), ("--dp", a.dp > 1),
+                           ("prefill/decode engines", bool(a.prefill_engines)),
+                           ("speculative decoding", bool(a.num_speculative_tokens))):
+            if used:
+                print(f"augur: --structured-outputs does not support {flag} yet", file=sys.stderr)
+                return 2
     if a.workers > 1:
         from augur.sim.parallel import unsupported
         if why := unsupported(a):
@@ -702,6 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                       kv_offload_link=_offload_link(a, *cpu_flags) if a.kv_offload_gib else None,
                       kv_offload_extra=a.kv_offload_extra_config,
                       kv_offload_tiers=a.kv_offload_tiers, hbm_gb=a.hbm_gb, hardware=a.hardware,
+                      structured_tokenizer=(a.tokenizer or a.model) if a.structured_outputs else None,
                       kv_events=a.router == "kv-aware",
                       step_log_tag=bool(a.step_log_vllm) and a.num_engines > 1)
     topology = None
@@ -802,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
     from augur.cost.tables import OutsideRegime
     try:
         rec = coord.run()
-    except OutsideRegime as e:
+    except (OutsideRegime, StructuredOutputsError) as e:
         print(f"augur: {e}", file=sys.stderr)
         return 2
     if a.output:

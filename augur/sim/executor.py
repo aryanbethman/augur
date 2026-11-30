@@ -23,6 +23,8 @@ from typing import Any, Callable
 import random
 import zlib
 
+import numpy as np
+
 from vllm.config import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorMetadata,
@@ -42,6 +44,7 @@ from augur.trace.workload import call_id
 from augur.verify.prefix_share import shared_tokens
 
 SYNTHETIC_TOKEN = 0  # emitted when the workload recorded no output IDs
+GRAMMAR_CHOICES = 8  # a call with no recorded tokens emits one of this many lowest-id tokens its grammar allows
 
 
 @dataclass
@@ -120,6 +123,13 @@ class SimContext:
         if not k or self.net is None:
             return 1.0
         return 1.0 + k * self.net.interference_rate() / self.hbm_bw_gbps
+    # Structured outputs (vLLM's xgrammar path), virtual time of the CPU work on the engine's thread: a grammar's
+    # compile in the pool (first time / found in the compiler's cache / the very first, which builds the tokenizer
+    # tables), and each step's bitmask fill and FSM advance per request that samples under a grammar.
+    grammar_compile_ns: int = 0
+    grammar_hit_ns: int = 0
+    grammar_init_ns: int = 0
+    grammar_step_ns: int = 0
     now_ns: int = 0
     gpu_free_ns: int = 0
     last_offload_wait_ns: int = 0  # the step's wait for flushed stores / sync loads (DP rounds add it to the CPU term)
@@ -162,6 +172,8 @@ class SimWorker:
             self.cudagraph = CudagraphDispatcher(vllm_config)
             self.cudagraph.initialize_cudagraph_keys(mode, uniform_decode_query_len=q)
         self._step = 0
+        self.structured: set[str] = set()  # requests that sample under a grammar
+        self._structured_rows: list[tuple[int, str, int]] = []  # this step: (index in the output, request, outputs before)
         sc = vllm_config.speculative_config
         faithful = sc is not None and sc.method == "ngram" and not ctx.spec_rate_only
         self.ngram = NgramDrafter(vllm_config) if faithful else None
@@ -247,6 +259,30 @@ class SimWorker:
             return None, None, kids
         return (meta if isinstance(meta, OffloadingConnectorMetadata) else None), None, [meta]
 
+    def sample_structured(self, out: ModelRunnerOutput, grammar_output) -> None:
+        """The tokens of requests sampling under a grammar, once vLLM's bitmask is known: the recorded token if the
+        call has one (it must be allowed), else a deterministic pick among the lowest-id allowed tokens. A grammar that
+        is complete allows only its stop tokens, which then end the call as in vLLM. Called by: SimExecutor.sample_tokens."""
+        rows = {r: i for i, r in enumerate(grammar_output.structured_output_request_ids)} if grammar_output else {}
+        for index, rid, n_before in self._structured_rows:
+            if rid not in rows:
+                # Async scheduling queued this step before the previous one's stop token finished the request;
+                # vLLM drops the output of a request it no longer holds, and builds no bitmask row for it.
+                out.sampled_token_ids[index] = [SYNTHETIC_TOKEN]
+                continue
+            mask = grammar_output.grammar_bitmask[rows[rid]]
+            rec = self.ctx.output_ids[rid]
+            if rid in self.ctx.recorded and n_before < len(rec):
+                tok = rec[n_before]
+                if not (int(mask[tok >> 5]) >> (tok & 31)) & 1:
+                    raise RuntimeError(f"{rid}: recorded output token {tok} (number {n_before}) is not allowed by its "
+                                       "grammar: the recorded tokens do not come from a run under this constraint")
+            else:
+                allowed = np.flatnonzero(np.unpackbits(mask.view(np.uint8), bitorder="little"))[:GRAMMAR_CHOICES]
+                tok = int(allowed[zlib.crc32(f"{rid}/{n_before}".encode()) % len(allowed)])
+            out.sampled_token_ids[index] = [tok]
+        self._structured_rows = []
+
     def take_draft_token_ids(self):
         out, self.ctx.pending_drafts = self.ctx.pending_drafts, None
         return out
@@ -255,6 +291,7 @@ class SimWorker:
     def execute_model(self, so) -> ModelRunnerOutput:
         for rid in so.finished_req_ids:
             self.reqs.pop(rid, None)
+            self.structured.discard(rid)
         if so.preempted_req_ids:
             for rid in so.preempted_req_ids:
                 self.reqs.pop(rid, None)
@@ -296,6 +333,8 @@ class SimWorker:
             n_prompt = len(nr.prompt_token_ids or ())
             n_known = len(nr.prefill_token_ids) if nr.prefill_token_ids else n_prompt
             self.reqs[nr.req_id] = st = _ReqState(num_prompt=n_prompt, num_output=n_known - n_prompt)
+            if nr.sampling_params is not None and nr.sampling_params.structured_outputs is not None:
+                self.structured.add(nr.req_id)
             self._track(nr.req_id, st, nr.prefill_token_ids or nr.prompt_token_ids)
             if track and nr.block_ids:
                 st.blocks = list(nr.block_ids[0])
@@ -320,6 +359,7 @@ class SimWorker:
         seqs: list[SeqWork] = []
         drafts_next: dict[str, list[int]] = {}
         proposing: list[tuple[str, _ReqState]] = []  # token-faithful ngram: requests that emit this step
+        self._structured_rows = []
         spec = so.scheduled_spec_decode_tokens or {}
         self._step += 1
         shared = shared_tokens([(rid, self.reqs[rid].blocks, before) for rid, before, n in work
@@ -364,6 +404,8 @@ class SimWorker:
                     n_emit = min(n_emit, max(len(rec) - st.num_output, 1))
                 toks = [rec[st.num_output + i] if rec and st.num_output + i < len(rec) else SYNTHETIC_TOKEN
                         for i in range(n_emit)]
+                if rid in self.structured:  # the token is chosen in sample_tokens, from the grammar's bitmask
+                    self._structured_rows.append((len(sampled), rid, st.num_output))
                 st.num_output += n_emit
                 sampled.append(toks)
                 if faithful:
@@ -423,6 +465,7 @@ class SimWorker:
             if self.ctx.net is not None and not replayed:
                 gpu = round(gpu * self.ctx.interference_factor(shape))
             cpu = (self.ctx.cpu_fixed_ns + self.ctx.cpu_per_request_ns * len(seqs)) if seqs else 0
+            cpu += self.ctx.grammar_step_ns * len(self._structured_rows)
             if not replayed:  # a replayed duration already holds its stalls
                 cpu += forward_ready - self.ctx.now_ns  # offload waits (flushed stores, sync loads) hold the step
             self.ctx.last_cpu_ns = cpu
@@ -485,6 +528,7 @@ def make_sim_executor(ctx: SimContext) -> type[Executor]:
         def sample_tokens(self, grammar_output, non_block=False):
             out, self._pending = self._pending, None
             assert out is not None, "sample_tokens without a forward"
+            self.worker.sample_structured(out, grammar_output)
             if non_block:
                 fut: Future = Future()
                 fut.set_result(out)
