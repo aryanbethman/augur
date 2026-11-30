@@ -102,6 +102,9 @@ class ReplayCost:
     rids: dict[str, str] = field(default_factory=dict)
     # KV offload: job id -> index (in durations) of the step whose output carried it
     kv_done_step: dict[int, int] = field(default_factory=dict)
+    # call id -> the logged time of the schedule that first scheduled it. A structured-output request's grammar was
+    # compiled by then (and not by the schedule before), which is all replay needs of the compile time.
+    first_sched_ns: dict[str, int] = field(default_factory=dict)
 
     def next_round_ns(self) -> int:
         if self.round_k >= len(self.rounds):
@@ -135,6 +138,11 @@ class ReplayCost:
         kv_done = {jid: sched_t[e["k"]] - t0 for e in ev if e["ev"] == "upd" for jid in e.get("jobs", ())}
         kv_done_step = {jid: i for i, (_, u) in enumerate(st) for jid in u.get("jobs", ())}
         sched_times = sorted(t - t0 for t in sched_t.values())
+        first_sched_ns: dict[str, int] = {}
+        for e in ev:
+            if e["ev"] == "sched":
+                for r in e["tok"]:
+                    first_sched_ns.setdefault(call_id(r), e["t"] - t0)
         rec = [e for e in ev if e["ev"] == "round"]
         rounds, round_dummy = [e["dur"] for e in rec], [e["dummy"] for e in rec]
         round_start, round_sched, round_upd, sched_at, upd = [e["t"] - t0 for e in rec], [], [], None, None
@@ -168,7 +176,8 @@ class ReplayCost:
                 d.append(d[-1])
             return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
                        round_dummy=round_dummy, round_start=round_start, round_sched=round_sched,
-                       round_upd=round_upd, add_round=add_round, rids=rids, kv_done_step=kv_done_step)
+                       round_upd=round_upd, add_round=add_round, rids=rids, kv_done_step=kv_done_step,
+                       first_sched_ns=first_sched_ns)
         d = []
         for i, (s, u) in enumerate(st):
             if u["left"] > 0 and i + 1 < len(st):
@@ -177,7 +186,8 @@ class ReplayCost:
                 d.append(u["t"] - s["t"])
         return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
                    round_dummy=round_dummy, round_start=round_start, round_sched=round_sched, round_upd=round_upd,
-                   add_round=add_round, rids=rids, kv_done_step=kv_done_step)
+                   add_round=add_round, rids=rids, kv_done_step=kv_done_step,
+                   first_sched_ns=first_sched_ns)
 
     def reported_this_step(self, job_id: int) -> bool:
         """The logged worker reported offload job ``job_id`` in the step being replayed now (the last one priced).

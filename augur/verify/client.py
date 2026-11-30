@@ -1,7 +1,8 @@
 """Replay an augur/LLMServingSim JSONL trace against a real `vllm serve`.
 
 Prompts are sent as the same token ids augur would use (augur.trace.workload builds
-them), with exact output lengths (`min_tokens = max_tokens`, `ignore_eos`) and
+them), with exact output lengths (`min_tokens = max_tokens`, `ignore_eos`; a call with structured outputs ends at its
+grammar's stop token, or at max_tokens) and
 request ids `augur.<call_id>.`, so a real run lines up with an augur run call
 for call (start the server with `--scheduler-cls augur.verify.hooks.Logging...`
 and AUGUR_STEP_LOG set to also get its step log). Flat requests are sent at
@@ -53,6 +54,8 @@ class Client:
         body = {"model": self.model, "prompt": call.prompt_ids, "max_tokens": call.output_toks,
                 "min_tokens": call.output_toks, "ignore_eos": True, "temperature": 0.0,
                 "stream": True, "return_token_ids": True, "request_id": f"augur.{call.call_id}."}
+        if call.structured is not None:  # the call ends at its grammar's stop token, or at max_tokens
+            body.update(min_tokens=0, ignore_eos=False, structured_outputs=call.structured)
         if call.priority:  # a server on the fcfs policy refuses any priority, so only send one that was set
             body["priority"] = call.priority
         generated: list[int] = []
@@ -78,7 +81,7 @@ class Client:
             self.failed.append((call.call_id, f"{type(e).__name__}: {e}"))
             return
         rec.end_ns = self._now()
-        if len(rec.token_times) != call.output_toks:
+        if len(rec.token_times) != call.output_toks and not (call.structured and 0 < len(rec.token_times) < call.output_toks):
             self.failed.append((call.call_id, f"{len(rec.token_times)} of {call.output_toks} tokens"))
             return
         self.recorder.done.append(rec)

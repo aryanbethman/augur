@@ -140,6 +140,9 @@ class Coordinator:
         self.decode_router = decode_router
         self.pd_link = pd_link or PDLink()
         self._by_vllm_id = {e.vllm_engine_id: e for e in engines}
+        for e in engines:
+            # A grammar compile ends: the engine's next step promotes the request (an event with no handler).
+            e.on_grammar_ready = lambda t, e=e: self._push(t, ARRIVAL, "grammar", e)
         # DP groups (one for now): ranks step in lockstep rounds.
         self.dp_group = [e for e in engines if e.spec.data_parallel_size > 1]
         self.dp_rounds = 0
@@ -321,6 +324,8 @@ class Coordinator:
         rec.end_ns = done_ns
         self.recorder.done.append(rec)
         call = self._calls.pop(call_id)
+        if call.structured is not None:  # it ended at its grammar's stop token or max_tokens
+            rec.output_toks = len(rec.token_times)
         (self.decode_router if self.pd else self.router).release(call, done_ns)
         del self._records[call_id]
         self._call_engine.pop(call_id, None)

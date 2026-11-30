@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,16 +14,17 @@ from unittest.mock import patch
 from vllm.config.kv_events import KVEventsConfig
 from vllm.engine import arg_utils
 from vllm.engine.arg_utils import EngineArgs
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams, StructuredOutputsParams
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core import EngineCore
 
 from augur.cost import CostModel
 from augur.sim.executor import SimContext, SimHardware, make_sim_executor
+from augur.sim.grammar import StructuredOutputsError
 from augur.sim.offload import OffloadLink, SimOffloadWorker
 from augur.sim.tiers import GIB, TierSpec, register_clock
-from augur.trace.workload import Call
+from augur.trace.workload import Call, call_id
 
 # The engine inside a synchronous step (for the step log's clock).
 _stepping: list = [None]
@@ -60,7 +63,53 @@ class EngineSpec:
     hbm_gb: float | None = None  # simulated GPU memory: unset batch limits are `vllm serve`'s for this GPU
     hardware: str = ""  # simulated GPU's name, which vLLM's batch defaults also look at
     step_log_tag: bool = False  # --step-log-vllm with several engines: this engine's log is <path>.e<id>.<pid>.jsonl
+    structured_tokenizer: str | None = None  # a model name or directory: serve structured outputs (vLLM's xgrammar path) with its tokenizer
     kv_events: bool = False  # publish vLLM's KV cache events (BlockStored / BlockRemoved) to this engine's in-process queue
+
+
+def _tokenizer_dir(name: str) -> str:
+    """The local directory of a tokenizer (and generation config): a directory as given, else a model in the local
+    Hugging Face cache (never downloaded). Called by: SimEngine.__init__."""
+    if os.path.isdir(name):
+        return name
+    from huggingface_hub import snapshot_download
+    try:
+        return snapshot_download(name, local_files_only=True)
+    except Exception as e:
+        raise StructuredOutputsError(f"structured outputs need the tokenizer of {name!r}, which is not in the local Hugging Face "
+                         f"cache: pass --tokenizer DIR with a local copy ({type(e).__name__})") from e
+
+
+class _GrammarFuture(Future):
+    """A compiled grammar that the scheduler sees as done once the virtual clock has reached ``ready_ns``: vLLM's
+    compile is asynchronous and requests wait in WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR until it ends."""
+
+    ready_ns = 0
+    ctx = None
+
+    def done(self) -> bool:
+        return super().done() and self.ctx.now_ns >= self.ready_ns
+
+
+class _CompilePool:
+    """In place of the StructuredOutputManager's thread pool: compiles on the host at once (xgrammar, vLLM's own
+    backend) and holds the result back until the cost model's compile time has passed on the virtual clock."""
+
+    def __init__(self, engine: "SimEngine") -> None:
+        self.engine = engine
+
+    def submit(self, fn, request) -> Future:
+        f = _GrammarFuture()
+        f.ctx = self.engine.ctx
+        f.ready_ns = self.engine.grammar_ready_ns(request)
+        try:
+            f.set_result(fn(request))
+        except Exception as e:  # vLLM fails only this request, from the future
+            f.set_exception(e)
+        return f
+
+    def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
+        return None
 
 
 def _simulated_gpu_batch_defaults(hardware: str, hbm_gb: float):
@@ -96,10 +145,12 @@ class SimEngine:
         # vLLM's --kv-offloading-size would replace the connector config, so with
         # tiers or PD (a MultiConnector) augur builds the offload connector itself.
         tiered = bool(spec.kv_offload_tiers) or (bool(spec.kv_offload_gib) and spec.kv_role is not None)
+        tok_dir = _tokenizer_dir(spec.structured_tokenizer) if spec.structured_tokenizer else None
         args = EngineArgs(
             model=spec.model_dir,
             served_model_name=spec.model_name,
-            skip_tokenizer_init=True,
+            skip_tokenizer_init=spec.structured_tokenizer is None,
+            **({"tokenizer": tok_dir, "generation_config": tok_dir} if tok_dir else {}),
             enforce_eager=spec.enforce_eager,
             dtype=spec.dtype,
             max_model_len=spec.max_model_len,
@@ -149,6 +200,13 @@ class SimEngine:
             pc, mc = self.vllm_config.parallel_config, self.vllm_config.model_config
             self.ctx.drafter = DraftCost(cost, sc.method, int(sc.num_speculative_tokens),
                                          draft_layer_count(self.vllm_config), mc.get_num_layers(pc))
+        self.on_grammar_ready = None  # set by the coordinator: called with the virtual time a grammar compile ends
+        self._add_ns = 0
+        self._compiled: dict = {}  # grammar key -> when its compile ends (xgrammar's compiler caches the result)
+        self._generation_config = None
+        if spec.structured_tokenizer:
+            self.core.structured_output_manager.executor = _CompilePool(self)
+            self._generation_config = self.vllm_config.model_config.try_get_generation_config()
         self.kv_event_queue: list = []
         if spec.kv_events:
             # vLLM's scheduler publishes each step's events (its block pool's, and
@@ -245,12 +303,41 @@ class SimEngine:
         s = self.core.scheduler
         return len(s.waiting) + len(s.running) + self.admitting
 
+    def grammar_ready_ns(self, request) -> int:
+        """When the pool finishes compiling this request's grammar. A replay of a real run takes it from the log (the
+        request's first schedule); else the cost model: a grammar's first compile takes ``grammar_compile_ns``, a
+        repeat finds it in xgrammar's cache (``grammar_hit_ns``, and not before the first compile ends), and the very
+        first grammar also builds the backend's tokenizer tables (``grammar_init_ns``). Called by: _CompilePool."""
+        ctx, key = self.ctx, request.structured_output_request.structured_output_key
+        logged = getattr(ctx.cost, "first_sched_ns", {}).get(call_id(request.request_id))
+        if logged is not None:
+            ready = logged
+        elif key in self._compiled:
+            ready = max(self._add_ns + ctx.grammar_hit_ns, self._compiled[key])
+        else:
+            ready = self._add_ns + ctx.grammar_compile_ns + (0 if self._compiled else ctx.grammar_init_ns)
+        self._compiled.setdefault(key, ready)
+        if ready > self._add_ns and self.on_grammar_ready is not None:
+            self.on_grammar_ready(ready)
+        return ready
+
     def add(self, call: Call, now_ns: int, request_id: str | None = None, max_tokens: int | None = None,
             kv_transfer_params: dict | None = None) -> None:
         n = call.output_toks if max_tokens is None else max_tokens
-        sp = SamplingParams(max_tokens=n, ignore_eos=True, min_tokens=n,
-                            output_kind=RequestOutputKind.DELTA, detokenize=False,
-                            extra_args={"kv_transfer_params": kv_transfer_params} if kv_transfer_params else None)
+        extra = {"extra_args": {"kv_transfer_params": kv_transfer_params} if kv_transfer_params else None}
+        if call.structured is None:
+            sp = SamplingParams(max_tokens=n, ignore_eos=True, min_tokens=n,
+                                output_kind=RequestOutputKind.DELTA, detokenize=False, **extra)
+        else:
+            # As a real server: the call ends at the grammar's stop token or max_tokens, whichever is first.
+            mgr = self.core.structured_output_manager
+            if self._generation_config is None:
+                raise StructuredOutputsError(f"{call.call_id} asks for structured outputs: run with --structured-outputs")
+            sp = SamplingParams(max_tokens=n, output_kind=RequestOutputKind.DELTA, detokenize=False,
+                                structured_outputs=StructuredOutputsParams(**call.structured), **extra)
+            sp.verify(self.vllm_config.model_config, self.vllm_config.speculative_config,
+                      self.vllm_config.structured_outputs_config, mgr.tokenizer)
+            sp.update_from_generation_config(self._generation_config, mgr.tokenizer.eos_token_id)
         rid = request_id or call.call_id
         if not self.core.scheduler.get_num_unfinished_requests():
             self.last_progress_ns = now_ns
@@ -260,6 +347,7 @@ class SimEngine:
             lora_request=None, cache_salt=None, data_parallel_rank=None, priority=call.priority,
         )
         self.ctx.output_ids[rid] = call.output_ids
+        self._add_ns = now_ns
         if call.recorded:
             self.ctx.recorded.add(rid)
         r, wave = self.core.preprocess_add_request(req)
