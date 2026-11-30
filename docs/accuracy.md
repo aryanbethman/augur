@@ -98,6 +98,21 @@ draft logit (max_num_seqs x k x vocabulary; 0.13 GiB here) to the measured or
 estimated reserve (since 2026-11-24), which puts its ngram cache at 84,320
 tokens against the real runs' 81,104-86,400. One model and one k.
 
+**Structured outputs** (`--structured-outputs`, 2026-11-30). A call may carry `structured_outputs` (JSON schema,
+regex, choice or grammar, as vLLM's StructuredOutputsParams takes it). augur runs vLLM's own path unchanged: the
+xgrammar backend compiles the grammar, the scheduler holds the request until it is ready, and each step builds the
+grammar bitmasks. Only the compile pool is replaced: it compiles on the host at once and reports the grammar ready
+when the virtual clock reaches the modelled compile time. The simulated model picks a token the bitmask allows (the
+recorded one when given), so a call ends at its grammar's stop token or max_tokens, as in vLLM. A real run on the
+4060 Ti (Qwen3-1.7B, 200 requests at 2 req/s, 156 of them structured with 26 distinct grammars) replays with every
+step identical: 1,393 / 1,393 async and 1,291 / 1,291 sync. Costs measured on the i7-12700 host, on one core: a first
+compile 4.8 ms mean (choice 1.3, JSON 4.5, regex 16.7), a cached grammar 0.09 ms, the backend's start-up at the first
+grammar 580 ms, and 23 us per structured request a step (bitmask 17.4, grammar advance 3.6). The first structured
+request's TTFT is 585 ms real against 647 ms in augur. Later structured calls waited 78 ms longer than plain ones in
+the real run, against 3 ms in augur; the cause is not found. That real run was on GPU 1, whose clock is locked, so
+only its decisions and the compile delay are compared, not its step times. Structured outputs are refused with
+workers, DP, prefill/decode engines and speculative decoding. BLIS has no structured outputs.
+
 ## 2. Step times: the profile
 
 Profile: Qwen3-1.7B TP1, RTX 4060 Ti, with the attention skew sweep (fork
@@ -123,6 +138,17 @@ size, padded tokens, KV lengths; fitted on one run, scored on another) was
 worse than the profile: held-out totals between 0.56 and 1.15, because a
 workload's steps cover too little of the shape space to identify the terms.
 The layer profile stays.
+
+**Profiling a GPU end to end** (`python -m augur.profile`, 2026-11-30). Run on the RTX 4060 Ti with the shipped
+profile's grid (`--max-kv 24574 --max-batch-tokens 2048 --max-num-seqs 128 --decode-q-lens 1,2,4`), every stage
+works with no manual step: memory about 1 min, layers 57 min, skew 6 h 3 min, convert 1 min. The only bug was that
+convert ignored `--variant` (fixed). The memory probe gives 9.05 GiB of KV against 9.12 GiB in the real runs. Against
+the shipped profile, cell for cell (new / shipped): attention median 1.000 (p5 0.976, p95 1.046), dense GEMMs median
+0.999, skew alpha median difference -0.003. Every GEMM at 512-2,048 tokens came out 5.5% faster, the same across
+ops, while 256 tokens and below match; a clock or power state between the two runs is the likely cause, not checked.
+On the six real runs without speculation, decode error is unchanged to within 0.1 points and step totals are 0.6-1.7
+points lower (sharegpt300 0.959 against 0.965, swe50 0.956 against 0.973), all from those large GEMMs. The shipped
+profile stays. The `shared_kv` entry below comes from `augur.profile_shared`, a separate step.
 
 **Decodes that share KV blocks.** The profile times decode attention with every request on its own blocks. With
 prefix caching, requests in one batch read the same physical blocks, which then come from L2 rather than DRAM: on
@@ -889,8 +915,9 @@ one-run table above.
   (ShareGPT) and 1.9x (SWE-bench) the CPU of one process.
 - **Memory:** BLIS's grows faster than the cluster (SWE-bench: 0.5, 2.0, 10.6, 62 GB from 16 to 1,024 GPUs), and it
   passes 100 GB on ShareGPT at 1,024 GPUs and on SWE-bench at 4,096. augur on one process needs 3.7-5.7 GB at
-  1,024. 16 workers need about twice that, so ShareGPT at 16,384 GPUs (about 140 GB from the 4,096 run) does not fit
-  this 125 GB host; SWE-bench at 16,384 does, in 76 GB and 1 h 55 min.
+  1,024. 16 workers needed about twice that, so ShareGPT at 16,384 GPUs (about 140 GB from the 4,096 run) did not fit
+  this 125 GB host; SWE-bench at 16,384 did, in 76 GB and 1 h 55 min. Fixed on 2026-11-30 (below): ShareGPT at
+  16,384 GPUs now runs in 75.7 GB.
 - **Start-up** (one call; wall / CPU s): 16 GPUs 8.9 / 9.9 on one process, 7.0 / 13.9 with 16 workers; 1,024 GPUs
   16 / 18.5 and 7.7 / 24.5; 16,384 GPUs 127 / 127 and 18.8 / 184.
 - **Caveats:** at 16-64 GPUs summed PSS of a one-process run read up to 0.5 GB above its RSS, so small one-process
@@ -966,13 +993,35 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   run now finishes inside BLIS's CPU time at 256 GPUs.
 - **What limits scaling:**
   - 4 workers on 4 physical cores cost 405 CPU s, and 8 workers on those cores' 8 hyperthreads 598 CPU s.
-  - On SWE-bench the main process's own work is about 40 s of a 112 s run, on the critical path: drawing filler
-    token ids (~17 s) and pickling long prompts (~9 s). Workers sit idle about half the time.
+  - On SWE-bench the main process's own work was about 40 s of a 112 s run, on the critical path: drawing filler
+    token ids (~17 s) and pickling long prompts (~9 s). Fixed on 2026-11-30 (below).
   - Least-loaded still stops every worker at each arrival.
 - **Start-up:** the 33 s measured on 2026-11-25 did not reproduce. A one-call run at 1,024 GPUs takes 9 s, 5.4 s of it
   imports.
-- **Not yet supported:** DP, prefill/decode engines, `--contention on`, replay and the LLMServingSim pricer are
-  refused with workers.
+- **Not yet supported:** DP, prefill/decode engines, `--contention on`, replay, structured outputs and the
+  LLMServingSim pricer are refused with workers. KV offload works with workers (tested against one process).
+- **Since 2026-11-30:**
+  - The main process no longer draws a prompt's filler ids: it ships a recipe (head, seed key, count), and the
+    worker that receives it draws the same ids. It still draws them when the router reads the prompt
+    (cache-aware).
+  - Workers pack a finished call's token times before sending them back. The main process used to unpickle every
+    call's raw times in the last window and pack them itself, a peak of about 9 GB at 4,096 GPUs.
+  - Byte-identical to one worker and to before, on ShareGPT and SWE-bench at 256 GPUs and ShareGPT at 1,024, and
+    for every router kind in the tests.
+  - Old and new code alternated on cores 2-18 (host load about 5; the GPU profiler held cores 0-1):
+
+| Run | Before: wall / summed PSS | After |
+| --- | --- | --- |
+| SWE-bench, 256 GPUs, 8 workers | 125 s / 2.8 GB | 96 s / 2.2 GB |
+| ShareGPT, 256 GPUs, 8 workers | 60 s / 3.3 GB | 54-58 s / 2.4 GB |
+| SWE-bench, 1,024 GPUs, 16 workers | 386 s / 7.1 GB (scale study) | 246 s / 4.5 GB |
+| ShareGPT, 1,024 GPUs, 16 workers | 147 s / 10.2 GB (scale study) | 147 s / 6.6 GB |
+| ShareGPT, 4,096 GPUs, 16 workers | 634 s / 34.7 GB (scale study) | 20.7 GB (agent's run, host shared) |
+| ShareGPT, 16,384 GPUs, 16 workers | stopped at 101 GB (scale study) | 3,068 s / 75.7 GB |
+
+  The 16,384-GPU ShareGPT run finished all 1,638,400 calls, 25.9 million engine steps and 92 s simulated. ShareGPT
+  at 256 GPUs was never held up by the main process, so its wall time barely moves. The 1,024-GPU before figures
+  are the scale study's, on cores 0-18 of a quiet host.
 
 **CPU per step** (2026-11-26, 256 GPUs, production load, cores 2-3, after start-up; output byte-identical):
 
@@ -1006,7 +1055,7 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
 - **Per request in flight:** about 26 KB. vLLM's own copy of each prompt is about a quarter of that and is left
   alone.
 - **Projection:** about 78 GB at 16,384 GPUs, inside this 125 GB host. The scale study (above) ran SWE-bench at
-  16,384 GPUs with 16 workers in 76 GB; ShareGPT with 16 workers did not fit.
+  16,384 GPUs with 16 workers in 76 GB. ShareGPT with 16 workers did not fit until 2026-11-30, and now takes 75.7 GB.
 
 **Compiling vLLM's scheduler with Cython** (2026-11-26, tried and not adopted).
 - **What was compiled:** copies of eight unchanged vLLM modules (scheduler, async scheduler, KV cache manager and

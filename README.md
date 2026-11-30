@@ -89,7 +89,9 @@ workload K times with disjoint prefixes, for larger clusters.
 `--workers N` runs the engines in N worker processes. The output is the same bytes as one process.
 Workers sync only where engines interact: at arrivals for routers that read engine state, otherwise
 in windows bounded by the delivery latency. It does not yet support DP, prefill/decode engines,
-`--contention on` or replay (docs/accuracy.md section 7).
+`--contention on`, replay or structured outputs (docs/accuracy.md section 7).
+`--structured-outputs` serves calls that carry `structured_outputs` (JSON schema, regex, choice or grammar) through
+vLLM's own xgrammar path; grammar compiles and bitmasks cost virtual time (docs/accuracy.md section 1).
 
 `--contention on` turns every KV transfer (offload, tiers, prefill/decode
 pulls) into a flow through shared resources (PCIe links, the host's PCIe root
@@ -202,4 +204,6 @@ To add a GPU or model, run `python -m augur.profile --model M --hardware NAME
 --tp N` on that GPU: it profiles with the LLMServingSim fork's profiler (KV up
 to `--max-kv` tokens, `--max-batch-tokens` per step), records vLLM's memory
 accounting, converts the result into `augur/profiles/` and prints what to
-commit. `--dry-run` shows the commands first.
+commit. `--dry-run` shows the commands first. On the RTX 4060 Ti the shipped
+grid takes about 7 hours and reproduces the shipped profile (docs/accuracy.md
+section 2); `python -m augur.profile_shared` adds the shared-KV term.
