@@ -71,7 +71,8 @@ class _Done(list):
     """Recorder.done: a call's times are packed as it is added, since none changes after it finishes."""
 
     def append(self, rec) -> None:
-        rec.token_times = pack_times(rec.token_times)
+        if not isinstance(rec.token_times, PackedTimes):  # --workers: the worker packed it
+            rec.token_times = pack_times(rec.token_times)
         super().append(rec)
 
 

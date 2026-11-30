@@ -34,6 +34,17 @@ def sessions(tmp_path_factory):
     return str(path)
 
 
+@pytest.fixture(scope="module")
+def lengths(workload, tmp_path_factory):
+    """The flat trace without token ids: every prompt is filler, which the workers draw themselves."""
+    path = tmp_path_factory.mktemp("lengths") / "lengths.jsonl"
+    with open(workload) as f, open(path, "w") as g:
+        for d in map(json.loads, f):
+            d.pop("input_tok_ids")
+            g.write(json.dumps(d) + "\n")
+    return str(path)
+
+
 def run(tmp_path, workers, workload, *args):
     d = tmp_path / f"w{workers}"
     d.mkdir()
@@ -44,6 +55,11 @@ def run(tmp_path, workers, workload, *args):
     for k in TIMING:
         summary.pop(k)
     logs = {os.path.basename(f).split(".")[1]: open(f, "rb").read() for f in glob.glob(str(d / "vllm.e*.jsonl"))}
+    if "--kv-offload-gib" in args:
+        # An engine waiting for a transfer is polled at every event of its process, so one process counts more empty
+        # steps (in `steps` and in vLLM's own log); nothing else differs.
+        summary.pop("steps")
+        logs = {}
     return (d / "out.csv").read_bytes(), (d / "steps.csv").read_bytes(), summary, logs
 
 
@@ -54,21 +70,29 @@ CASES = {
     "cache-aware sync sessions": ("sessions", FIXED + ["--router", "cache-aware", "--no-async-scheduling"]),
     "least-loaded sync sessions": ("sessions", FIXED + ["--router", "least-loaded", "--no-async-scheduling"]),
     "kv-aware async flat": ("flat", FIXED + ["--router", "kv-aware", "--async-scheduling"]),
+    "round-robin filler prompts": ("lengths", FIXED + ["--router", "round-robin", "--filler-vocab", "150000"]),
+    "cache-aware filler prompts": ("lengths", FIXED + ["--router", "cache-aware", "--filler-vocab", "150000"]),
+    "kv offload sync sessions": ("sessions", FIXED + ["--router", "cache-aware", "--no-async-scheduling",
+                                                      "--num-gpu-blocks", "70", "--max-model-len", "1024", "--kv-offload-gib", "0.05",
+                                                      "--kv-offload-gbps", "25"]),
+    "kv offload async sessions": ("sessions", FIXED + ["--router", "power-of-two", "--async-scheduling",
+                                                       "--num-gpu-blocks", "70", "--max-model-len", "1024", "--kv-offload-gib", "0.05",
+                                                       "--kv-offload-gbps", "25"]),
     "sticky no delivery wait": ("sessions", FIXED + ["--router", "sticky-least-loaded", "--delivery-latency-ms", "0.5",
                                                        "--frontend-latency-ms", "0"]),
 }
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_three_workers_match_one_process(tmp_path, workload, sessions, case):
+def test_three_workers_match_one_process(tmp_path, workload, sessions, lengths, case):
     kind, args = CASES[case]
-    wl = workload if kind == "flat" else sessions
+    wl = {"flat": workload, "sessions": sessions, "lengths": lengths}[kind]
     with ThreadPoolExecutor(2) as pool:  # the two runs are independent: start-up of one overlaps the other
         one, three = pool.map(lambda w: run(tmp_path, w, wl, *args), (1, 3))
     assert three[0] == one[0]  # the result CSV
     assert three[1] == one[1]  # the step log
     assert three[2] == one[2]  # the printed summary
-    assert three[3] == one[3] and one[3]  # vLLM's own per-engine step logs
+    assert three[3] == one[3] and (one[3] or "--kv-offload-gib" in args)  # vLLM's own step logs
 
 
 def test_workers_refuse_what_they_cannot_split(tmp_path, workload):

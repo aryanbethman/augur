@@ -37,7 +37,7 @@ from types import SimpleNamespace
 from collections import defaultdict
 
 from augur.sim.coordinator import ARRIVAL, Coordinator, _Event, install_step_log_clock
-from augur.trace.metrics import CallRecord
+from augur.trace.metrics import CallRecord, pack_times
 
 INF = 1 << 62
 WINDOW_NS = 1_000_000_000  # without sessions or in-flight counts to wait for, how much arrival time main ships at once
@@ -167,7 +167,7 @@ class _Shard(Coordinator):
 
     def _finish(self, call_id, rec, eng) -> None:
         self._done.append((call_id, rec.first_sched_ns, rec.cached_tokens, rec.num_preemptions,
-                           rec.token_times))
+                           pack_times(rec.token_times)))  # packed here: smaller to ship, and main need not
         del self._calls[call_id], self._records[call_id]
         self.w.pop(call_id, None)
         eng.ctx.output_ids.pop(call_id, None)
@@ -212,6 +212,7 @@ def _serve(conn, build, ids, delivery_ns: int, kv: bool) -> None:
 class ParallelCoordinator(Coordinator):
     def __init__(self, *args, workers: int, build, **kw) -> None:
         super().__init__(*args, **kw)
+        self.workload.defer_filler = True
         self._build = build  # ids -> the engines of that worker, built in it
         self.workers = min(workers, len(self.engines))
         self.needs = getattr(self.router, "needs", "engines")

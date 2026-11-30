@@ -90,6 +90,38 @@ class _Filler:
         return list(range(base, base + count))
 
 
+class _Deferred:
+    """A prompt ``head`` + ``count`` filler ids, drawn only when read. With --workers the main process only needs the
+    length, and pickling ships the recipe: the worker that unpickles it draws the ids (the same, being seeded by key)."""
+
+    __slots__ = ("head", "key", "count", "vocab", "_ids")
+
+    def __init__(self, head: list[int], key: str, count: int, vocab: int) -> None:
+        self.head, self.key, self.count, self.vocab, self._ids = head, key, count, vocab, None
+
+    def ids(self) -> list[int]:
+        if self._ids is None:
+            ids = _randranges(random.Random(zlib.crc32(self.key.encode())), 1000, self.vocab, self.count)
+            self._ids = self.head + ids if self.head else ids
+        return self._ids
+
+    def __len__(self) -> int:
+        return len(self.head) + self.count
+
+    def __getitem__(self, i):
+        return self.ids()[i]
+
+    def __iter__(self):
+        return iter(self.ids())
+
+    def __reduce__(self):
+        return _draw, (self.head, self.key, self.count, self.vocab)
+
+
+def _draw(head, key, count, vocab) -> list[int]:
+    return _Deferred(head, key, count, vocab).ids()
+
+
 def _randranges(rng: random.Random, lo: int, hi: int, count: int) -> list[int]:
     """``[rng.randrange(lo, hi) for _ in range(count)]``, the same ids, from 32-bit words drawn in bulk. randrange
     takes the top k bits of the generator's next 32-bit word (k = bit length of hi - lo) and draws again while that is
@@ -172,6 +204,7 @@ class Workload:
     # holds the original's records, not its own: a cluster of hundreds of engines costs no more memory per session.
     replicas: int = 1
     replica_jitter_s: float = 5.0
+    defer_filler: bool = False  # --workers: leave drawing a prompt's filler ids to the worker (see _Deferred)
     _filler: _Filler = field(default_factory=_Filler)
     _generated: dict = field(default_factory=dict)
 
@@ -234,7 +267,10 @@ class Workload:
         if shift:
             rec_in = [(t + shift) % REPLICA_VOCAB for t in rec_in]
         if len(rec_in) < n_in:
-            rec_in += self._filler.ids(n_in - len(rec_in), call_id + "/in")
+            if self.defer_filler and self.filler_vocab:
+                rec_in = _Deferred(rec_in, call_id + "/in", n_in - len(rec_in), self.filler_vocab)
+            else:
+                rec_in += self._filler.ids(n_in - len(rec_in), call_id + "/in")
         rec_out = list(d.get("output_tok_ids") or ())[:n_out] if self.recorded_outputs else []
         if shift:
             rec_out = [(t + shift) % REPLICA_VOCAB for t in rec_out]
