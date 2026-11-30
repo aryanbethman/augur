@@ -170,3 +170,11 @@ def test_decode_q_lens_reach_the_profiler():
     cmd = P.profiler_command(a)
     assert cmd[cmd.index("--attention-decode-q-lens") + 1] == "1,4"
     assert "--attention-decode-q-lens" not in P.profiler_command(args())
+
+
+def test_variant_reaches_the_converter():
+    a = args("--variant", "bf16-tp4proj")
+    a.max_model_len = 100
+    cmd = P.convert_command(a, "bf16-tp4proj", P.Path("o.json.gz"), None, None)
+    assert cmd[cmd.index("--profile-variant") + 1] == "bf16-tp4proj"
+    assert "--profile-variant" not in P.convert_command(args(), "bf16", P.Path("o.json.gz"), None, None)

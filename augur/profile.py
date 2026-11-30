@@ -273,6 +273,8 @@ def find_variant(a) -> str:
 def convert_command(a, variant: str, out: Path, cluster: Path | None, prov: Path | None) -> list[str]:
     cmd = [a.python, "-m", "augur.cost.convert", "--fork", a.fork, "--hardware", a.hardware, "--model", a.model,
            "--tp", str(a.tp), "--out", str(out)]
+    if a.variant:  # else the converter would read the folder the profiler names by default
+        cmd += ["--profile-variant", a.variant]
     if a.tp > 1:
         cmd += ["--cluster-config", str(cluster) if cluster else "<generated cluster config>"]
     if prov:
@@ -322,13 +324,15 @@ def _run(cmd, cwd, env, log: Path | None = None) -> str:
     print("$", " ".join(cmd), flush=True)
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     lines = []
-    logf = open(log, "w") if log else None
+    logf = open(log, "a") if log else None  # a resumed stage keeps the earlier output
     try:
         for line in proc.stdout:
             sys.stdout.write(line)
+            sys.stdout.flush()
             lines.append(line)
             if logf:
                 logf.write(line)
+                logf.flush()  # the log is what you tail during a multi-hour stage
     finally:
         if logf:
             logf.close()
@@ -484,8 +488,9 @@ def run(a, stages: list[str], work: Path) -> int:
             continue
         if stage in ("layers", "skew"):
             work.mkdir(parents=True, exist_ok=True)
+            t0 = time.time()
             _run(cmd, a.fork, env, work / f"{stage}.log")
-            state.finish(stage, cmd)
+            state.finish(stage, cmd, seconds=round(time.time() - t0))
         elif stage == "memory":
             _memory(a, gpus, work, cmd, spec_path, mem_json, env, state)
         elif stage == "convert":
