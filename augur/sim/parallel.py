@@ -59,8 +59,10 @@ def _least_toks(call) -> int:
 
 def unsupported(a) -> str | None:
     """Why this configuration cannot use --workers > 1, or None. Called by: cli.main."""
-    # shortcut: PD engines meet outside the router (KV pulls), so main would have to sync with them; lift by running
-    # ahead by the minimum KV transfer time.
+    # shortcut: PD engines meet outside the router. A prefill's last landing hands the call to a decode engine at the
+    # same instant, and the decode engine's pull ending frees the prefill engine's blocks (deliver_sending), so
+    # workers would have to meet at every landing and pass pull completions through main. Running ahead by the minimum
+    # KV transfer time only covers the second direction (tens of microseconds against ms steps); lift by redesign.
     if a.prefill_engines or a.decode_engines:
         return "--workers > 1 does not support prefill/decode engines yet"
     # shortcut: the fabric and the replayed logs are shared state across engines (and ASTRA-Sim is a process of its own).
