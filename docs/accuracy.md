@@ -734,6 +734,28 @@ at this scale to say which is right.
   decisions, not which router is fastest.
 - **Limits:** one run per router.
 
+**Keeping up with vLLM** (2026-12-06, from BLIS's GitHub history through the API; nothing cloned). BLIS pins the vLLM
+version it ports (`stack.json`) and names it in release notes, commits and pull requests from October 2026 on; before
+that its parity commits cite no release. Four ports are stamped:
+
+| vLLM | Released | BLIS port landed | Lag | Non-test Go lines changed | Test lines added |
+| --- | --- | --- | --- | --- | --- |
+| 0.31.0 | 2026-10-05 | 2026-10-13 | 8 d | 4,002 | 4,494 |
+| 0.32.0 | 2026-10-18 | 2026-10-28 | 10 d | 6,348 | 5,503 |
+| 0.33.0 | 2026-11-01 | 2026-11-17 | 16 d | 9,008 | 7,638 |
+| 0.34.0 | 2026-11-16 | 2026-11-23 | 7 d | 735 | 878 |
+
+- **Lag:** median 9 days from release to landing (first visible work after 4-15 days), while these releases came 13-15
+  days apart: for most of each cycle BLIS models the previous vLLM.
+- **Lines:** 20,093 non-test Go lines and 18,513 test lines over the four. 0.31.0 is a rules pack and config keys, not
+  a scheduler rewrite (the mixed refactor beside it, +6,693/-7,245 Go, is not counted). The first three also carry
+  features that landed with the port (offload tiers, LoRA, DeepSeek-V4.1), so they are upper bounds; the scheduler
+  and KV files alone took 702 lines for 0.33.0, and 0.34.0 took 735 in all.
+- **Caveats:** 0.34.0 was ported from a main-branch commit dated after the release, not the tag; 0.33.0 has no GitHub
+  release, so its tag date is used; the work spans three BLIS repositories (inference-sim, blis-vllm, blis-schemas)
+  and Go in other repositories is not counted. BLIS now pins 0.34.0 while augur is still on 0.33.0;
+  augur's own move to a newer vLLM, for comparison, is not done yet.
+
 ## 6. Research code written once for vLLM and augur
 
 vLLM 0.33's CPU offloading manager takes its eviction policy by name from the connector's extra config
@@ -947,7 +969,9 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   - A completion can reach the router or a session no earlier than the delivery latency after it. So workers advance
     in windows bounded by that latency, or by 1 s of arrivals when the router reads neither completions nor engine
     state and no session call is in flight.
-  - Routers that read engine state (least-loaded, kv-aware) stop the workers at every arrival.
+  - Routers that read engine state (kv-aware) stop the workers at every arrival. Least-loaded reads only each
+    engine's number of unfinished requests, which can drop no earlier than the start of the step that ends a call
+    (since 2026-12-06), so main routes every arrival up to that instant from the loads the workers last reported.
 - **Byte-identical to one process:**
   - ShareGPT and SWE-bench at 64 and 256 GPUs at production load (5,878-25,600 calls).
   - ShareGPT at 1,024 GPUs (61,440 calls) with 4, 8 and 16 workers.
@@ -995,11 +1019,15 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   - 4 workers on 4 physical cores cost 405 CPU s, and 8 workers on those cores' 8 hyperthreads 598 CPU s.
   - On SWE-bench the main process's own work was about 40 s of a 112 s run, on the critical path: drawing filler
     token ids (~17 s) and pickling long prompts (~9 s). Fixed on 2026-11-30 (below).
-  - Least-loaded still stops every worker at each arrival.
+  - Least-loaded stopped every worker at each arrival. Fixed on 2026-12-06 (below).
 - **Start-up:** the 33 s measured on 2026-11-25 did not reproduce. A one-call run at 1,024 GPUs takes 9 s, 5.4 s of it
   imports.
-- **Not yet supported:** DP, prefill/decode engines, `--contention on`, replay, structured outputs and the
-  LLMServingSim pricer are refused with workers. KV offload works with workers (tested against one process).
+- **Not yet supported:** prefill/decode engines, `--contention on`, replay and the LLMServingSim pricer are refused
+  with workers. KV offload, structured outputs and DP work with workers (tested against one process); a run has one
+  DP group, and it runs in one worker, so DP gains nothing from workers. Prefill/decode needs a redesign: a prefill's
+  last step hands its call to a decode engine at that instant, and the decode engine's pull ending frees the prefill
+  engine's blocks, so workers would meet at every handoff. Running ahead by the minimum KV transfer time covers only
+  the second direction, tens of microseconds against millisecond steps.
 - **Since 2026-11-30:**
   - The main process no longer draws a prompt's filler ids: it ships a recipe (head, seed key, count), and the
     worker that receives it draws the same ids. It still draws them when the router reads the prompt
@@ -1022,6 +1050,13 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   The 16,384-GPU ShareGPT run finished all 1,638,400 calls, 25.9 million engine steps and 92 s simulated. ShareGPT
   at 256 GPUs was never held up by the main process, so its wall time barely moves. The 1,024-GPU before figures
   are the scale study's, on cores 0-18 of a quiet host.
+- **Since 2026-12-06:**
+  - Least-loaded no longer stops the workers at each arrival (above). At 256 GPUs with 8 workers, cores 2-18 (host
+    load 4-7), output byte-identical: ShareGPT 91.7 s before, 59.0-60.7 s after (three runs; main's own CPU 19.3 to
+    15.8 s); SWE-bench 134 s before, 127-131 s after, as session waits already bound how far workers run. Async
+    scheduling gains nothing, as an async step has no minimum duration.
+  - Structured outputs with workers: a structured call can end at its grammar's stop token, so the workers' bound on
+    the earliest finish counts one token for it, not its output_toks (a sessions test fails without this).
 
 **CPU per step** (2026-11-26, 256 GPUs, production load, cores 2-3, after start-up; output byte-identical):
 

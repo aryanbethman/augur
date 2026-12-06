@@ -9,7 +9,7 @@ Finished work lives in docs/accuracy.md and git history, not here.
 Rule for every change: output stays byte-identical unless the change is meant to move it, the six real-GPU replays
 stay exact, and the full test suite passes.
 
-Rule for large-scale runs (items 1, 2, 12): engines must be loaded as in production, so time goes to real
+Rule for large-scale runs (items 1, 2, 11): engines must be loaded as in production, so time goes to real
 scheduling work, not start-up, idle engines or a draining tail. scripts/baselines/speed.py's defaults do this:
 replicated ShareGPT at 10 req/s per GPU and SWE-bench at 0.2 sessions/s per GPU (the real single-GPU runs' rates).
 Report each run's busy share, mean batch against the real run's, and start-up CPU apart from the run
@@ -24,7 +24,8 @@ Where things stand (docs/accuracy.md sections 5-7):
   one augur process.
 - **Memory:** on SWE-bench at 1,024 GPUs augur needs 3.7 GB (one process) or 4.5 GB (16 workers), against BLIS's
   62 GB. BLIS passes 100 GB on ShareGPT at 1,024 GPUs and on SWE-bench at 4,096. augur runs SWE-bench at 16,384 GPUs
-  in 76 GB (16 workers, 1 h 55 min) and ShareGPT at 16,384 in 75.7 GB (51 min).
+  in 76 GB (16 workers, 1 h 55 min) and ShareGPT at 16,384 in 75.7 GB (51 min). Least-loaded routing no longer
+  stops the workers at each arrival (ShareGPT 256 GPUs, 8 workers: 92 to 60 s).
 - **Utility:**
   - BLIS with one fixed speculation acceptance rate picks the wrong ngram depth on code, RAG and chat, outside
     run-to-run noise. augur's picks hold within noise.
@@ -38,14 +39,13 @@ where the answer depends on token content and vLLM's own block ids (overlapping 
 speculation acceptance), on memory at scale, and on running a researcher's code unchanged. It will not win CPU per
 step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopted; docs/accuracy.md section 7).
 
-1. [ ] **What workers still refuse or slow down** (the main process and memory were fixed on 2026-11-30):
-   - a DP group inside one worker;
-   - PD running ahead by the minimum KV transfer time;
-   - structured outputs with workers;
-   - least-loaded still stops every worker at each arrival.
+1. [ ] **Prefill/decode engines with workers** (the rest of the worker limits were lifted by 2026-12-06): needs a
+   redesign. A prefill's last step hands its call to a decode engine at that instant and the pull ending frees the
+   prefill's blocks, so pull starts and completions would pass between workers through main (docs/accuracy.md
+   section 7). Running ahead by the minimum KV transfer time alone gains nothing.
 2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but GPU 1's clock
    lock hides timing, and augur and BLIS rank the routers differently at 64 and 1,024 engines. Settling which router
-   is best needs unlocked GPUs (rented, item 10).
+   is best needs unlocked GPUs (rented, item 9).
 
 ## 2. Standalone and reusable
 
@@ -55,24 +55,23 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    the repo with a shipped profile.
 4. [ ] **Push fork commit e8625e0** (feature/vllm-sim-20261114), which the shipped 4060 Ti profile's provenance points
    at. Needs the owner, from a machine with access.
-5. [ ] **BLIS's porting lag, from its git history** (no download): for each vLLM release BLIS followed, the Go lines
-   changed and the days between the vLLM release and BLIS's port.
-6. [ ] **augur's vLLM upgrade.** Move augur to the next vLLM release: lines changed, the six real replays rerun, and
-   a decision change that only the new code produces. Needs the new vLLM wheel (download).
-7. [ ] **Third-party and unreleased code on day one.** LMCache's connector unmodified, replayed against a real LMCache
+5. [ ] **augur's vLLM upgrade.** Move augur to the next vLLM release: lines changed, the six real replays rerun, and
+   a decision change that only the new code produces. BLIS takes a median 9 days and 735-9,008 Go lines per release
+   (docs/accuracy.md section 5). Needs the new vLLM wheel (download).
+6. [ ] **Third-party and unreleased code on day one.** LMCache's connector unmodified, replayed against a real LMCache
    run, and a vLLM release candidate or open pull request run without changes to augur. Needs downloads.
 
 ## 3. Needs rented GPUs
 
-8. [ ] **H100 profiles** for Llama-3.1-70B TP4 out to 32k KV tokens (the shipped one stops at 2,048 KV tokens and
+7. [ ] **H100 profiles** for Llama-3.1-70B TP4 out to 32k KV tokens (the shipped one stops at 2,048 KV tokens and
    2,048 tokens per step; augur warns and reports steps_beyond_profile). About 4-12 GPU hours.
-9. [ ] **MoE with wider expert parallelism** than DP2 + EP2 of TP1 ranks: profile those layouts, then price them from
+8. [ ] **MoE with wider expert parallelism** than DP2 + EP2 of TP1 ranks: profile those layouts, then price them from
    tables. Today they fall back to the fork's legacy EP table (unverified; its collective rule was derived for two
    ranks, and DP rounds through ASTRA-Sim cost ~25 ms each). MoE TP8 has no profile to fit against.
-10. [ ] **Real prefill/decode replay** (one prefill and one decode engine; needs NIXL), and multi-GPU timing on
-    GPUs without a clock lock (GPU 1 here is locked).
-11. [ ] **The per-step CPU term on a second host.** 1.3 ms is one host's value (i7-12700, vLLM 0.33).
-12. [ ] **Engines across hosts** (after item 1): the same sync over the network, for 100k+ GPUs.
+9. [ ] **Real prefill/decode replay** (one prefill and one decode engine; needs NIXL), and multi-GPU timing on
+   GPUs without a clock lock (GPU 1 here is locked).
+10. [ ] **The per-step CPU term on a second host.** 1.3 ms is one host's value (i7-12700, vLLM 0.33).
+11. [ ] **Engines across hosts:** the same worker sync over the network, for 100k+ GPUs.
 
 ## 4. Parked
 

@@ -88,8 +88,8 @@ docs/accuracy.md section 6). `--replicate-sessions K` repeats a session
 workload K times with disjoint prefixes, for larger clusters.
 `--workers N` runs the engines in N worker processes. The output is the same bytes as one process.
 Workers sync only where engines interact: at arrivals for routers that read engine state, otherwise
-in windows bounded by the delivery latency. It does not yet support DP, prefill/decode engines,
-`--contention on`, replay or structured outputs (docs/accuracy.md section 7).
+in windows bounded by the delivery latency. It does not yet support prefill/decode engines,
+`--contention on` or replay (docs/accuracy.md section 7); a DP group runs in one worker.
 `--structured-outputs` serves calls that carry `structured_outputs` (JSON schema, regex, choice or grammar) through
 vLLM's own xgrammar path; grammar compiles and bitmasks cost virtual time (docs/accuracy.md section 1).
 
