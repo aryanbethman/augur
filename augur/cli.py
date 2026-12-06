@@ -293,7 +293,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="serve the workload's structured-output constraints (a call's `structured_outputs`: json, "
                         "regex, choice, grammar) through vLLM's own xgrammar path: requests wait for their grammar "
                         "to compile, each step builds the grammar bitmasks, and a call ends at its grammar's stop "
-                        "token or its output_toks. Not with --workers, --dp, prefill/decode engines or speculative "
+                        "token or its output_toks. Not with --dp, prefill/decode engines or speculative "
                         "decoding")
     p.add_argument("--tokenizer", default=None,
                    help="with --structured-outputs: the tokenizer (and generation config) xgrammar compiles against, "
@@ -590,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
         print("augur: PD needs both --prefill-engines and --decode-engines", file=sys.stderr)
         return 2
     if a.structured_outputs:
-        for flag, used in (("--workers", a.workers > 1), ("--dp", a.dp > 1),
+        for flag, used in (("--dp", a.dp > 1),
                            ("prefill/decode engines", bool(a.prefill_engines)),
                            ("speculative decoding", bool(a.num_speculative_tokens))):
             if used:

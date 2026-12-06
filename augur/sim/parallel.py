@@ -50,6 +50,11 @@ def step_floor(eng, tokens: int, done: int = 0) -> int:
     return max(0, -(-tokens // (1 + eng.ctx.spec_k)) - done) * (0 if eng.async_sched else eng.ctx.cpu_fixed_ns)
 
 
+def _least_toks(call) -> int:
+    """Fewest output tokens the call can end with: a structured one may stop at its grammar's end token."""
+    return 1 if call.structured is not None else call.output_toks
+
+
 def unsupported(a) -> str | None:
     """Why this configuration cannot use --workers > 1, or None. Called by: cli.main."""
     # shortcut: DP and PD engines meet outside the router (a DP group's lockstep rounds, KV pulls), so main would have
@@ -130,11 +135,11 @@ class _Shard(Coordinator):
             elif ev.kind == "wadmit":
                 eng, call = ev.payload
                 if call.call_id in self.w:
-                    best = min(best, ev.t + step_floor(eng, call.output_toks) + self.w[call.call_id][0])
+                    best = min(best, ev.t + step_floor(eng, _least_toks(call)) + self.w[call.call_id][0])
         for cid, (w, eng) in self.w.items():
             rec = self._records.get(cid)
             if rec is not None:  # a call not yet in its engine is counted above
-                left = self._calls[cid].output_toks - len(rec.token_times)
+                left = _least_toks(self._calls[cid]) - len(rec.token_times)
                 at = land.get(eng.engine_id)
                 best = min(best, (at + step_floor(eng, left, 1) if at is not None else until + step_floor(eng, left)) + w)
         return best
@@ -263,7 +268,7 @@ class ParallelCoordinator(Coordinator):
         w = self._successor_wait(call)
         if w is not None:
             delay = self.frontend_latency_ns + int(self.frontend_ns_per_token * len(call.prompt_ids))
-            b = self.now + delay + step_floor(self.engines[0], call.output_toks) + w
+            b = self.now + delay + step_floor(self.engines[0], _least_toks(call)) + w
             self._wcall[call.call_id] = w
             self._unsent_b = min(self._unsent_b, b)
             self._limit = min(self._limit, b + self.delivery_latency_ns)

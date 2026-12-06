@@ -132,7 +132,6 @@ def test_replay_reproduces_every_step(tmp_path, wl, tokenizer, mode):
 
 
 @pytest.mark.parametrize("flags, message", [
-    (["--workers", "2"], "--workers"),
     (["--dp", "2"], "--dp"),
     (["--num-speculative-tokens", "3"], "speculative decoding"),
     (["--prefill-engines", "1", "--decode-engines", "1"], "prefill/decode"),
@@ -140,6 +139,34 @@ def test_replay_reproduces_every_step(tmp_path, wl, tokenizer, mode):
 def test_unsupported_settings_are_refused(wl, flags, message):
     r = run(["--structured-outputs", "--workload", wl, *flags], check=False)
     assert r.returncode == 2 and f"does not support {message}" in r.stderr, r.stderr[-500:]
+
+
+@pytest.fixture()
+def sessions(tmp_path):
+    """Six sessions of three turns, each turn under a constraint (a call that ends at its grammar's stop token ends well
+    before its output_toks, which the workers' run-ahead must not assume)."""
+    path = tmp_path / "sessions.jsonl"
+    with open(path, "w") as f:
+        for s in range(6):
+            subs = [{"input_toks": 40, "output_toks": 200, "input_tok_ids": [1000 + 100 * s + 7 * t + j for j in range(40)],
+                     "tool_duration_ns": 5_000_000 * t,
+                     "structured_outputs": CONSTRAINTS[(s + t) % 3]} for t in range(3)]
+            f.write(json.dumps({"session_id": f"s{s}", "arrival_time_ns": s * 20_000_000, "sub_requests": subs}) + "\n")
+    return str(path)
+
+
+@pytest.mark.parametrize("mode", ["--async-scheduling", "--no-async-scheduling"])
+@pytest.mark.parametrize("kind, extra", [("wl", ["--router", "round-robin"]),
+                                         ("sessions", ["--router", "sticky-least-loaded", "--delivery-latency-ms", "0.5"])])
+def test_workers_match_one_process(tmp_path, request, tokenizer, kind, extra, mode):
+    workload = request.getfixturevalue(kind)
+    out = []
+    for n in (1, 3):
+        run(["--structured-outputs", "--workload", workload, mode, "--engines", "4", *extra, "--workers", str(n),
+             "--grammar-compile-ms", "20", "--grammar-cache-hit-ms", "1", "--grammar-step-us", "30",
+             "--output", str(tmp_path / f"{n}.csv"), "--step-log", str(tmp_path / f"{n}.steps.csv")])
+        out.append([open(tmp_path / f"{n}{x}", "rb").read() for x in (".csv", ".steps.csv")])
+    assert out[0] == out[1] and out[0][0].count(b"\n") > 12
 
 
 def test_a_constraint_without_the_flag_is_refused(wl):
