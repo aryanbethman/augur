@@ -14,6 +14,8 @@ BASE = ["--model", "Qwen/Qwen3-1.7B", "--engines", "6", "--num-gpu-blocks", "600
         "--max-model-len", "8192", "--max-num-batched-tokens", "512", "--step-cpu-us", "300", "--quiet"]
 FIXED = ["--cost", "fixed", "--fixed-step-ms", "8", "--fixed-per-token-us", "15"]
 TABLES = ["--hardware", "RTX4060Ti", "--cost", "tables"]
+DP = ["--model", "Qwen/Qwen3-30B-A3B-Instruct-2507", "--hardware", "RTXPRO6000", "--hbm-gb", "96", "--dp", "2",
+      "--enable-expert-parallel"]  # a DP group is in one worker
 TIMING = ("wall_s", "vllm_step_cpu_ms_per_step")
 
 
@@ -73,6 +75,8 @@ CASES = {
                                                                  "--step-cpu-us", "3000", "--engines", "3", "--fixed-step-ms", "1"]),
     "least-loaded sync flat": ("flat", FIXED + ["--router", "least-loaded", "--no-async-scheduling", "--step-cpu-us", "2000"]),
     "least-loaded async flat": ("flat", FIXED + ["--router", "least-loaded", "--async-scheduling"]),
+    "dp2 sync flat": ("flat", DP + ["--router", "round-robin", "--no-async-scheduling"]),
+    "dp2 async least-loaded sessions": ("sessions", DP + ["--router", "least-loaded", "--async-scheduling"]),
     "kv-aware async flat": ("flat", FIXED + ["--router", "kv-aware", "--async-scheduling"]),
     "round-robin filler prompts": ("lengths", FIXED + ["--router", "round-robin", "--filler-vocab", "150000"]),
     "cache-aware filler prompts": ("lengths", FIXED + ["--router", "cache-aware", "--filler-vocab", "150000"]),
@@ -104,5 +108,5 @@ def test_workers_refuse_what_they_cannot_split(tmp_path, workload):
         return subprocess.run([sys.executable, "-m", "augur.cli", *BASE, *FIXED, *extra, "--workload", workload,
                                "--workers", "2"], capture_output=True, text=True)
     with ThreadPoolExecutor(2) as pool:
-        for p in pool.map(refused, (["--dp", "2"], ["--prefill-engines", "1", "--decode-engines", "1"])):
+        for p in pool.map(refused, (["--prefill-engines", "1", "--decode-engines", "1"],)):
             assert p.returncode == 2 and "--workers > 1 does not support" in p.stderr

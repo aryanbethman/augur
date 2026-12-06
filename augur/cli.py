@@ -762,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.workers > 1:  # the workers build the engines; main keeps stand-ins and one real engine's config
         from augur.sim.parallel import RemoteEngine
         first = _build_engines(a, spec, cost, replay_costs, topology, ids=[0])[0]
-        engines = [RemoteEngine(i, first) for i in range(a.engines)]
+        engines = [RemoteEngine(i, first) for i in range(a.num_engines)]
         build = functools.partial(_build_engines, a, spec, cost, replay_costs, topology)
     else:
         engines = _build_engines(a, spec, cost, replay_costs, topology)

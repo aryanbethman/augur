@@ -59,10 +59,10 @@ def _least_toks(call) -> int:
 
 def unsupported(a) -> str | None:
     """Why this configuration cannot use --workers > 1, or None. Called by: cli.main."""
-    # shortcut: DP and PD engines meet outside the router (a DP group's lockstep rounds, KV pulls), so main would have
-    # to sync with them; lift by keeping a DP group in one worker and running ahead by the minimum KV transfer time.
-    if a.dp > 1 or a.prefill_engines or a.decode_engines:
-        return "--workers > 1 does not support --dp or prefill/decode engines yet"
+    # shortcut: PD engines meet outside the router (KV pulls), so main would have to sync with them; lift by running
+    # ahead by the minimum KV transfer time.
+    if a.prefill_engines or a.decode_engines:
+        return "--workers > 1 does not support prefill/decode engines yet"
     # shortcut: the fabric and the replayed logs are shared state across engines (and ASTRA-Sim is a process of its own).
     if a.contention == "on" or a.replay_durations or a.replay_arrivals or a.cost == "llmservingsim" or a.lss_loop_compat:
         return "--workers > 1 does not support --contention on, replay, --cost llmservingsim or --lss-loop-compat"
@@ -119,7 +119,7 @@ class _Shard(Coordinator):
         self._seq = itertools.count(1)  # 0 marks the landings the loop applies inline
         self.by_id = {e.engine_id: e for e in engines}
         self.queued = dict.fromkeys(self.by_id, 0)  # calls in the queue not yet in their engine
-        self._pushed_at: dict[int, int] = {}
+        self._pushed_at: dict[tuple[int, int], int] = {}  # (engine, landing time) -> when the step was started
         self.landings: list = []
         self._done: list = []
         self.w: dict[str, tuple] = {}  # call id -> (tool wait of its successor, or 0, and its engine)
@@ -134,7 +134,7 @@ class _Shard(Coordinator):
         land = {}
         best = INF
         for ev in self._q:
-            if ev.kind == "step_done":
+            if ev.kind in ("step_done", "dpa_done"):
                 eid = ev.payload[0].engine_id
                 land[eid] = min(land.get(eid, INF), ev.t)
             elif ev.kind == "wadmit":
@@ -154,8 +154,8 @@ class _Shard(Coordinator):
         return best
 
     def _push(self, t, prio, kind, payload) -> None:
-        if kind == "step_done":
-            self._pushed_at[payload[0].engine_id] = self.now
+        if kind in ("step_done", "dpa_done"):
+            self._pushed_at[payload[0].engine_id, t] = self.now
         super()._push(t, prio, kind, payload)
 
     def _on_arrival(self, ev) -> None:
@@ -173,7 +173,7 @@ class _Shard(Coordinator):
         eid = ev.payload[0].engine_id
         # A landing the loop applies inline (seq 0) comes after the queued ones of its instant, in engine order;
         # the queued ones in the order their steps were started.
-        key = (ev.t, 3, 0, eid) if ev.seq == 0 else (ev.t, 2, self._pushed_at.pop(eid), eid)
+        key = (ev.t, 3, 0, eid) if ev.seq == 0 else (ev.t, 2, self._pushed_at.pop((eid, ev.t)), eid)
         self._tap.events, self._tap.firsts, self._done = None, [], []
         super()._on_step_done(ev)
         if self._tap.events or self._tap.firsts or self._done:
@@ -216,7 +216,7 @@ def _serve(conn, build, ids, delivery_ns: int, kv: bool) -> None:
             cost = engines[0].ctx.cost
             conn.send([(e.engine_id, e.steps, e.sched_cpu_s, e.step_log,
                         e.ctx.offload.job_ns if e.ctx.offload is not None else None) for e in engines]
-                      + [getattr(cost, "steps_beyond_profile", None)])
+                      + [getattr(cost, "steps_beyond_profile", None), (shard.dp_rounds, shard.dp_dummy_forwards)])
             return
     except BaseException as e:  # noqa: BLE001 - main re-raises it
         try:
@@ -230,7 +230,8 @@ class ParallelCoordinator(Coordinator):
         super().__init__(*args, **kw)
         self.workload.defer_filler = True
         self._build = build  # ids -> the engines of that worker, built in it
-        self.workers = min(workers, len(self.engines))
+        # a DP group's ranks step in lockstep rounds, so they stay together (the run has one group)
+        self.workers = 1 if self.dp_group else min(workers, len(self.engines))
         self.needs = getattr(self.router, "needs", "engines")
         self._state = self.needs in ("engines", "load")  # the router reads the engines' state
         self._ctx = (0, 0, 0, 0)  # the instant being applied: what a pushed event is keyed by
@@ -429,7 +430,7 @@ class ParallelCoordinator(Coordinator):
             by_id = {e.engine_id: e for e in self.engines}
             beyond = None
             for conn in self._conns:
-                *rows, extra = self._recv(conn)
+                *rows, extra, dp = self._recv(conn)
                 for eid, steps, cpu, log, jobs in rows:
                     e = by_id[eid]
                     e.steps, e.sched_cpu_s = steps, cpu
@@ -437,6 +438,8 @@ class ParallelCoordinator(Coordinator):
                         e.step_log = log
                     if jobs is not None:
                         e.ctx.offload = SimpleNamespace(job_ns=jobs)
+                if any(e.spec.data_parallel_size > 1 for e in self.engines):  # a DP group is in one worker
+                    self.dp_rounds, self.dp_dummy_forwards = dp
                 if extra is not None:  # each worker counts from the value it inherited
                     base = self._beyond0
                     beyond = (beyond or base) + extra - base
