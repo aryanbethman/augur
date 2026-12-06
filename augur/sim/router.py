@@ -66,7 +66,8 @@ class _Policy:
     (route), Coordinator._finish and _on_step_done (release). Calls: choose."""
 
     # What choose reads beyond its own state, for --workers (augur.sim.parallel): "none", completions known up to
-    # the call's arrival ("completions": in-flight counts), or the engines' own state at that instant ("engines").
+    # the call's arrival ("completions": in-flight counts), the engines' number of unfinished requests ("load"), or
+    # the engines' own state at that instant ("engines").
     needs = "none"
 
     def __init__(self) -> None:
@@ -115,7 +116,7 @@ class LeastLoaded(_Policy):
     """Fewest waiting + running requests in the engine; ties go to the lowest
     engine id. Matches the fork's default router, which counts requests only."""
 
-    needs = "engines"
+    needs = "load"
 
     def choose(self, call, engines, now_ns):
         return min(engines, key=lambda e: (e.load(), e.engine_id)).engine_id

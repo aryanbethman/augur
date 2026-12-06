@@ -20,6 +20,8 @@ Why the order is the same. Engines meet only through the router and through sess
 * ``Router.needs`` says what a placement reads. "none": nothing from the engines (round-robin, hashes, ...), so
   main routes a whole window at once. "completions": in-flight counts, which are exact inside that window.
   "engines": the engines' queue lengths and KV events, so the workers stop at every arrival instant and report.
+  "load": only waiting + running requests, which change only when a call finishes (``_Shard.bound(finish=True)``
+  says the earliest that can happen), so the workers report their loads and main routes every arrival up to then.
 
 An engine at an arrival's instant is seen as the single-process loop sees it: its events before that instant are
 done, those at it are not (arrivals come first within an instant).
@@ -122,9 +124,12 @@ class _Shard(Coordinator):
         self._done: list = []
         self.w: dict[str, tuple] = {}  # call id -> (tool wait of its successor, or 0, and its engine)
 
-    def bound(self, until: int) -> int:
-        """The earliest a call that has a ``w`` can finish, plus its w (module docstring); INF if none."""
-        if until >= INF or not self.w:
+    def bound(self, until: int, finish: bool = False) -> int:
+        """The earliest a call that has a ``w`` can finish, plus its w (module docstring); INF if none. With `finish`,
+        every call counts, with w 0: the earliest time the load of an engine can drop. That is when the engine starts the
+        step that ends a call (the scheduler applies a step's outputs at its start), one step before its landing."""
+        calls = {cid: (0, self.by_id[r.instance_id]) for cid, r in self._records.items()} if finish else self.w
+        if until >= INF or not (calls or finish and self._q):
             return INF
         land = {}
         best = INF
@@ -134,14 +139,18 @@ class _Shard(Coordinator):
                 land[eid] = min(land.get(eid, INF), ev.t)
             elif ev.kind == "wadmit":
                 eng, call = ev.payload
-                if call.call_id in self.w:
-                    best = min(best, ev.t + step_floor(eng, _least_toks(call)) + self.w[call.call_id][0])
-        for cid, (w, eng) in self.w.items():
+                if finish or call.call_id in self.w:
+                    best = min(best, ev.t + step_floor(eng, _least_toks(call), finish) + (0 if finish else self.w[call.call_id][0]))
+        for cid, (w, eng) in calls.items():
             rec = self._records.get(cid)
             if rec is not None:  # a call not yet in its engine is counted above
                 left = _least_toks(self._calls[cid]) - len(rec.token_times)
                 at = land.get(eng.engine_id)
-                best = min(best, (at + step_floor(eng, left, 1) if at is not None else until + step_floor(eng, left)) + w)
+                if finish:  # an async engine may start a step before the one in flight lands
+                    at = at if not eng.async_sched else None
+                    best = min(best, (at if at is not None else until) + step_floor(eng, left, 1 + (at is not None)))
+                else:
+                    best = min(best, (at + step_floor(eng, left, 1) if at is not None else until + step_floor(eng, left)) + w)
         return best
 
     def _push(self, t, prio, kind, payload) -> None:
@@ -187,7 +196,7 @@ def _serve(conn, build, ids, delivery_ns: int, kv: bool) -> None:
         while True:
             msg = conn.recv()
             if msg[0] == "adv":
-                _, until, admits, loads = msg
+                _, until, admits, needs = msg
                 for t, eid, call, w in admits:
                     shard.queued[eid] += 1
                     if w is not None:
@@ -195,8 +204,10 @@ def _serve(conn, build, ids, delivery_ns: int, kv: bool) -> None:
                     shard._push(t, ARRIVAL, "wadmit", (shard.by_id[eid], call))
                 shard._drain(None if until >= INF else until)
                 landings, shard.landings = shard.landings, []
+                loads = needs in ("engines", "load")
                 conn.send((landings, {e.engine_id: type(e).load(e) + shard.queued[e.engine_id] for e in engines}  # not main's patched load
-                           if loads else None, shard._q[0].t if shard._q else INF, shard.bound(until)))
+                           if loads else None, shard._q[0].t if shard._q else INF, shard.bound(until),
+                           shard.bound(until, True) if needs == "load" else INF))
                 continue
             for e in engines:
                 log = getattr(e.core.scheduler, "_log", None)
@@ -221,6 +232,7 @@ class ParallelCoordinator(Coordinator):
         self._build = build  # ids -> the engines of that worker, built in it
         self.workers = min(workers, len(self.engines))
         self.needs = getattr(self.router, "needs", "engines")
+        self._state = self.needs in ("engines", "load")  # the router reads the engines' state
         self._ctx = (0, 0, 0, 0)  # the instant being applied: what a pushed event is keyed by
         self._owner = {e.engine_id: e.engine_id % self.workers for e in self.engines}
         self._out: list[list] = [[] for _ in range(self.workers)]  # calls to ship, per worker
@@ -232,6 +244,8 @@ class ParallelCoordinator(Coordinator):
         self._pending = False  # a window is out whose answer main has not read
         self._limit = INF  # main may apply queue events before this
         self._wb = [INF] * self.workers  # each worker's bound (``_Shard.bound``) as of its last answer
+        self._fin = [INF] * self.workers  # the same for ``finish=True``, and for calls not yet sent to a worker:
+        self._unsent_fin = INF
         self._unsent_b = self._pend_b = INF  # the same for calls not yet sent to a worker, and sent in the window out
         self._wcall: dict[str, int] = {}  # call id -> w, from its release to its shipping
         for e in self.engines:  # what a router reads, as the workers last reported
@@ -244,14 +258,21 @@ class ParallelCoordinator(Coordinator):
             # sees it in the worker's `queued` count, or in `_unsent` within the instant it was routed.
             eng, call = payload
             eng.admitting -= 1
-            if self.needs == "engines":
+            if self._state:
                 self._unsent[eng.engine_id] += 1
+            self._note_unsent(eng, call, t)
             self._out[self._owner[eng.engine_id]].append((t, eng.engine_id, call, self._wcall.pop(call.call_id, None)))
             self._outmin = min(self._outmin, t)
             return
         heapq.heappush(self._q, _Event(t, prio, (*self._ctx, next(self._seq)), kind, payload))
 
+    def _note_unsent(self, eng, call, t) -> None:
+        if self.needs == "load":
+            self._unsent_fin = min(self._unsent_fin, t + step_floor(eng, _least_toks(call), 1))
+            self._limit = min(self._limit, self._unsent_fin + 1)  # arrivals up to that instant see this load
+
     def _admit(self, eng, call) -> None:
+        self._note_unsent(eng, call, self.now)
         self._out[self._owner[eng.engine_id]].append((self.now, eng.engine_id, call, self._wcall.pop(call.call_id, None)))
         self._unsent[eng.engine_id] += 1
         self._outmin = min(self._outmin, self.now)
@@ -301,10 +322,11 @@ class ParallelCoordinator(Coordinator):
         if self._pending:
             self._collect()  # not two windows ahead: main would block sending while a worker blocks replying
         for conn, out in zip(self._conns, self._out):
-            conn.send(("adv", until, out, self.needs == "engines"))
+            conn.send(("adv", until, out, self.needs))
         self._pend_b, self._unsent_b = self._unsent_b, INF
         self._out = [[] for _ in range(self.workers)]
         self._unsent.clear()
+        self._unsent_fin = INF
         self._outmin = INF
         self._pending = True
 
@@ -314,7 +336,7 @@ class ParallelCoordinator(Coordinator):
         self._pend_b = INF
         landings = []
         for i, conn in enumerate(self._conns):
-            lands, loads, self._next_event[i], self._wb[i] = self._recv(conn)
+            lands, loads, self._next_event[i], self._wb[i], self._fin[i] = self._recv(conn)
             landings += lands
             if loads:
                 self._load.update(loads)
@@ -364,7 +386,14 @@ class ParallelCoordinator(Coordinator):
                 return
             horizon = max(horizon, first)
             bound = self._bound()
-            if self.needs == "engines":
+            if self._state:
+                if self.needs == "load":
+                    # nothing finishes before `fin`, so every load main reads until then is the one it has
+                    before = min(bound, min(min(self._fin), self._unsent_fin) + 1)
+                    if main_next < before:
+                        self._limit = INF
+                        self._apply_main_events(before)
+                        continue
                 until = min(main_next, bound)
                 self._advance(until)
                 horizon, self._limit = until, INF
