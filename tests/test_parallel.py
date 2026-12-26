@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-BASE = ["--model", "Qwen/Qwen3-1.7B", "--engines", "6", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
+BASE = ["--model", "Qwen/Qwen3-1.7B", "--engines", "6", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
         "--max-model-len", "8192", "--max-num-batched-tokens", "512", "--step-cpu-us", "300", "--quiet"]
 FIXED = ["--cost", "fixed", "--fixed-step-ms", "8", "--fixed-per-token-us", "15"]
 TABLES = ["--hardware", "RTX4060Ti", "--cost", "tables"]
@@ -81,10 +81,10 @@ CASES = {
     "round-robin filler prompts": ("lengths", FIXED + ["--router", "round-robin", "--filler-vocab", "150000"]),
     "cache-aware filler prompts": ("lengths", FIXED + ["--router", "cache-aware", "--filler-vocab", "150000"]),
     "kv offload sync sessions": ("sessions", FIXED + ["--router", "cache-aware", "--no-async-scheduling",
-                                                      "--num-gpu-blocks", "70", "--max-model-len", "1024", "--kv-offload-gib", "0.05",
+                                                      "--block-size", "16", "--num-gpu-blocks", "70", "--max-model-len", "1024", "--kv-offload-gib", "0.05",
                                                       "--kv-offload-gbps", "25"]),
     "kv offload async sessions": ("sessions", FIXED + ["--router", "power-of-two", "--async-scheduling",
-                                                       "--num-gpu-blocks", "70", "--max-model-len", "1024", "--kv-offload-gib", "0.05",
+                                                       "--block-size", "16", "--num-gpu-blocks", "70", "--max-model-len", "1024", "--kv-offload-gib", "0.05",
                                                        "--kv-offload-gbps", "25"]),
     "capped round-robin flat": ("flat", FIXED + ["--router", "round-robin", "--max-concurrency", "12"]),
     "capped least-loaded sync sessions": ("sessions", FIXED + ["--router", "least-loaded", "--no-async-scheduling",

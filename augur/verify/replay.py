@@ -278,7 +278,8 @@ class ReplayWorkload(Workload):
             c.session_id = None  # released by time, not by the previous call
             c.after_step_start = c.call_id in self._after_sched
             out.append(c)
-        out.sort(key=lambda c: (c.arrival_ns, c.call_id))
+        logged = {cid: i for i, cid in enumerate(self._arrivals)}  # requests that came in the same instant: the log's order
+        out.sort(key=lambda c: (c.arrival_ns, logged[c.call_id]))
         missing = set(self._arrivals) - {c.call_id for c in out}
         if missing:
             raise ValueError(f"{len(missing)} logged requests are not in the trace, e.g. {next(iter(missing))}")

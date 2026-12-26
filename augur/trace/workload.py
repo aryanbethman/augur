@@ -28,8 +28,11 @@ calls are kept only until the session ends.
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import itertools
 import json
+import os
 import random
 import re
 import zlib
@@ -41,6 +44,7 @@ import numpy as np
 # Filler ids live far above any real vocabulary, each request in its own range.
 _FILLER_BASE = 1 << 40
 _FILLER_STRIDE = 1 << 24
+_INT32_FILLER = 1 << 20  # the first filler id when ids must fit 32 bits: still above any vocabulary
 
 
 @dataclass
@@ -72,6 +76,14 @@ class Session:
     shift: int = 0  # --replicate-sessions: added to every recorded token id of this copy (mod REPLICA_VOCAB)
 
 
+@functools.cache
+def _vllm_int32() -> bool:
+    """Whether the installed vLLM keeps token ids in 32 bits (looks for its token buffer without importing vLLM)."""
+    spec = importlib.util.find_spec("vllm")
+    return any(os.path.exists(os.path.join(d, "v1", "token_buffer.py")) for d in (spec.submodule_search_locations or ())) \
+        if spec else False
+
+
 class _Filler:
     """Token ids for the parts of a prompt/output the trace did not record.
 
@@ -81,22 +93,32 @@ class _Filler:
     and part, which a real vLLM server accepts; augur and a real run then
     build identical prompts whatever order calls are released in."""
 
-    def __init__(self, vocab: int | None = None) -> None:
+    def __init__(self, vocab: int | None = None, int32: bool = False) -> None:
         self._n = itertools.count()
         self.vocab = vocab
+        self._next = _INT32_FILLER if int32 else None  # int32: ids handed out one after another instead of in wide ranges
+
+    def _base(self, count: int) -> int:
+        """The first of ``count`` ids no request has yet (32-bit ones start over after 2 billion tokens)."""
+        if self._next is None:
+            return _FILLER_BASE + next(self._n) * _FILLER_STRIDE
+        if self._next + count >= 1 << 31:
+            self._next = _INT32_FILLER
+        base, self._next = self._next, self._next + count
+        return base
 
     def lazy(self, count: int, key: str):
         """The ids ``ids(count, key)`` would return, as a sequence that holds only the part being read (an output is
         read in order as the call decodes, so a call in flight need not hold all of it). Called by: make_call."""
         if self.vocab:
             return _LazyRandom(zlib.crc32(key.encode()), self.vocab, count)
-        base = _FILLER_BASE + next(self._n) * _FILLER_STRIDE
+        base = self._base(count)
         return range(base, base + count)
 
     def ids(self, count: int, key: str = "") -> list[int]:
         if self.vocab:
             return _randranges(random.Random(zlib.crc32(key.encode())), 1000, self.vocab, count)
-        base = _FILLER_BASE + next(self._n) * _FILLER_STRIDE
+        base = self._base(count)
         return list(range(base, base + count))
 
 
@@ -214,12 +236,13 @@ class Workload:
     # holds the original's records, not its own: a cluster of hundreds of engines costs no more memory per session.
     replicas: int = 1
     replica_jitter_s: float = 5.0
+    int32_filler: bool | None = None  # filler ids fit 32 bits: LMCache and vLLM 0.34+ store them so. None: if vLLM needs it
     defer_filler: bool = False  # --workers: leave drawing a prompt's filler ids to the worker (see _Deferred)
     _filler: _Filler = field(default_factory=_Filler)
     _generated: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        self._filler = _Filler(self.filler_vocab)
+        self._filler = _Filler(self.filler_vocab, _vllm_int32() if self.int32_filler is None else self.int32_filler)
         if self.output_tokens:
             with open(self.output_tokens) as f:
                 self._generated = {r["call_id"]: r["output_tok_ids"] for r in map(json.loads, f)}

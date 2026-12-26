@@ -8,7 +8,7 @@ import pytest
 
 from augur import cli
 
-SMALL = ["--model", "Qwen/Qwen3-1.7B", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+SMALL = ["--model", "Qwen/Qwen3-1.7B", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
          "--max-num-batched-tokens", "512", "--quiet"]
 FIXED = ["--cost", "fixed", "--fixed-step-ms", "8", "--fixed-per-token-us", "15"]
 MOE_DP = ["--model", "Qwen/Qwen3-30B-A3B-Instruct-2507", "--hardware", "RTXPRO6000", "--hbm-gb", "96", "--dp", "2",

@@ -141,7 +141,7 @@ def test_cli_prices_a_run(tmp_path, workload):
     env = dict(os.environ, VLLM_LOGGING_LEVEL="WARNING")
     out = tmp_path / "r.csv"
     cmd = [sys.executable, "-m", "augur.cli", "--model", "Qwen/Qwen3-1.7B", "--cost", "roofline", "--hardware",
-           "RTX4060Ti", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+           "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
            "--max-num-batched-tokens", "512", "--no-recorded-outputs", "--no-async-scheduling", "--quiet",
            "--workload", workload, "--output", str(out)]
     subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

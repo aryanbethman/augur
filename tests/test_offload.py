@@ -126,7 +126,7 @@ def test_reports_bytes_and_time_moved():
 # ---- whole runs -----------------------------------------------------------------
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "400", "--max-num-seqs", "16", "--max-model-len", "4096",
+        "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16", "--max-model-len", "4096",
         "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 N_SESSIONS, N_TURNS = 10, 5

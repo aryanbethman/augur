@@ -134,7 +134,7 @@ def test_whole_run_is_identical(tmp_path):
     for cost in ("tables", "llmservingsim"):
         out[cost] = tmp_path / f"{cost}.csv"
         subprocess.run([sys.executable, "-m", "augur.cli", "--cost", cost, "--hardware", "RTX4060Ti",
-                        "--model", "Qwen/Qwen3-1.7B", "--num-gpu-blocks", "1200", "--max-model-len", "8192",
+                        "--model", "Qwen/Qwen3-1.7B", "--block-size", "16", "--num-gpu-blocks", "1200", "--max-model-len", "8192",
                         "--max-num-seqs", "32", "--max-num-batched-tokens", "1024", "--no-recorded-outputs",
                         "--workload", os.path.join(FORK, "workloads", "sharegpt-qwen3-32b-300-sps10.jsonl"),
                         "--num-entries", "80", "--quiet", "--output", str(out[cost])],

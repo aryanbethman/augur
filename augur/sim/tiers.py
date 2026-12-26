@@ -33,12 +33,17 @@ from typing import Any, ClassVar
 
 import numpy as np
 from typing_extensions import override
-from vllm.v1.kv_offload.base import LookupResult, Medium, OffloadKey, ReqContext, RequestOffloadingContext
+from vllm.v1.kv_offload.base import LookupResult, Medium, OffloadKey, ReqContext
 from vllm.v1.kv_offload.tiering import spec as tiering_spec
 from vllm.v1.kv_offload.tiering.base import JobResult, SecondaryTierManager, TransferJob
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 from augur.sim.offload import OffloadLink
+
+try:
+    from vllm.v1.kv_offload.tiering.base import SecondaryTierRequestContext as _RequestContext  # 0.36
+except ImportError:
+    from vllm.v1.kv_offload.base import RequestOffloadingContext as _RequestContext
 
 GIB = 1 << 30
 _MAP_NORESERVE = getattr(mmap, "MAP_NORESERVE", 0x4000)  # Linux value; Python's mmap module does not export it
@@ -138,11 +143,8 @@ class SimMemoryTier(SecondaryTierManager):
 
     medium: ClassVar[Medium] = Medium.CPU
 
-    def __init__(self, offloading_spec, primary_kv_view: memoryview, tier_type: str, name: str,
-                 capacity_bytes: int, gbps: float, latency_ns: int, clock: str,
-                 backpressure_detector=None) -> None:
-        super().__init__(offloading_spec=offloading_spec, primary_kv_view=primary_kv_view, tier_type=tier_type,
-                         backpressure_detector=backpressure_detector)
+    def __init__(self, *, name: str, capacity_bytes: int, gbps: float, latency_ns: int, clock: str, **of_vllm) -> None:
+        super().__init__(**of_vllm)  # vLLM's own arguments, which differ between 0.33 and 0.36
         self.name = name
         self.link = OffloadLink(gbps=gbps, latency_ns=latency_ns)
         self.capacity = capacity_bytes // self.block_size_bytes  # chunks
@@ -180,6 +182,10 @@ class SimMemoryTier(SecondaryTierManager):
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         now = self._clock.tier_clock_ns
+        if not getattr(job_metadata, "materialize", lambda: True)():
+            # 0.36 takes the CPU tier's slots only now; with none free nothing moves, and the tier reports success.
+            self._add_job(self._reads, job_metadata.job_id, True, [], [], now)
+            return
         found = [k for k in job_metadata.keys if k in self._present]
         missing = [k for k in job_metadata.keys if k not in self._present]
         for k in found:
@@ -206,8 +212,8 @@ class SimMemoryTier(SecondaryTierManager):
         return bool(self._jobs)
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        return RequestOffloadingContext()
+    def on_new_request(self, req_context: ReqContext):
+        return _RequestContext()
 
     @override
     def drain_jobs(self) -> None:

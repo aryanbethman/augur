@@ -12,7 +12,7 @@ from augur.cli import main
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 from shortest_prompt_first import ShortestPromptQueue  # noqa: E402
 
-BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--num-gpu-blocks", "600", "--max-model-len", "8192",
+BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-model-len", "8192",
         "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-recorded-outputs", "--no-async-scheduling", "--quiet", "--num-entries", "12",
         "--max-num-seqs", "1"]  # one request at a time: the queue's order is the service order

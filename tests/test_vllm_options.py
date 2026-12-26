@@ -46,7 +46,7 @@ class CountingScheduler(Scheduler):
 
 def test_custom_scheduler_class_is_used_and_still_step_logged(tmp_path, workload):
     CountingScheduler.calls = 0
-    argv = [*BASE, "--workload", workload, "--num-entries", "3", "--num-gpu-blocks", "600",
+    argv = [*BASE, "--workload", workload, "--num-entries", "3", "--block-size", "16", "--num-gpu-blocks", "600",
             "--scheduler-cls", f"{__name__}.CountingScheduler", "--step-log-vllm", str(tmp_path / "steps")]
     assert main(argv) == 0
     assert CountingScheduler.calls > 0
@@ -79,7 +79,7 @@ def write_trace(path, rows):
 
 def finish_order(tmp_path, workload, *args):
     out = tmp_path / "run.csv"
-    augur(workload, "--max-num-seqs", "1", "--num-gpu-blocks", "600", "--output", str(out), *args)
+    augur(workload, "--max-num-seqs", "1", "--block-size", "16", "--num-gpu-blocks", "600", "--output", str(out), *args)
     with open(out) as f:
         return [int(r["request id"]) for r in sorted(csv.DictReader(f), key=lambda r: int(r["end_time"]))]
 
@@ -96,8 +96,8 @@ def test_own_log_replay_is_exact_with_priorities(tmp_path, workload):
     with open(workload) as f:
         rows = [json.loads(line) for line in f]
     wl = write_trace(tmp_path / "prio.jsonl", [dict(r, priority=(i * 7) % 4) for i, r in enumerate(rows)])
-    args = ["--num-gpu-blocks", "600", "--scheduling-policy", "priority"]
-    augur(wl, "--num-gpu-blocks", "600", "--step-log-vllm", str(tmp_path / "fcfs"))
+    args = ["--block-size", "16", "--num-gpu-blocks", "600", "--scheduling-policy", "priority"]
+    augur(wl, "--block-size", "16", "--num-gpu-blocks", "600", "--step-log-vllm", str(tmp_path / "fcfs"))
     augur(wl, *args, "--step-log-vllm", str(tmp_path / "orig"))
     augur(wl, *args, "--replay-durations", glob.glob(str(tmp_path / "orig.*.jsonl"))[0],
           "--step-log-vllm", str(tmp_path / "rep"))

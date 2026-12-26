@@ -14,7 +14,7 @@ from augur.verify import calibrate
 from augur.verify.calibrate import fit_scales, total_error
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+        "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
         "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-recorded-outputs", "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 
@@ -83,7 +83,7 @@ def test_a_dummy_forward_takes_the_step_scale_but_no_class_scale():
     assert adjust_gpu_ns(1000, dummy, scale=2.0, class_scales={"decode": 3.0}) == 2000
 
 
-TABLES = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
+TABLES = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
           "--max-model-len", "8192", "--max-num-batched-tokens", "512", "--no-recorded-outputs", "--no-async-scheduling",
           "--quiet"]
 CALIBRATE = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--max-num-seqs", "16",

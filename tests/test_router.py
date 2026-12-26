@@ -167,7 +167,7 @@ def test_every_policy_is_listed():
 # ---- whole runs: agent sessions on four engines ---------------------------------
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--engines", "4",
-        "--num-gpu-blocks", "2000", "--max-num-seqs", "16", "--max-model-len", "8192",
+        "--block-size", "16", "--num-gpu-blocks", "2000", "--max-num-seqs", "16", "--max-model-len", "8192",
         "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 N_SESSIONS, N_TURNS = 12, 6

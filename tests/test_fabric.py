@@ -222,7 +222,7 @@ def test_one_link_in_the_fabric_reproduces_shared_link_to_the_ns():
 # ---- whole runs ----------------------------------------------------------------------
 
 MODEL = "Qwen/Qwen3-1.7B"
-BASE = ["--model", MODEL, "--cost", "fixed", "--num-gpu-blocks", "400", "--max-num-seqs", "16",
+BASE = ["--model", MODEL, "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16",
         "--max-model-len", "4096", "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8",
         "--fixed-per-token-us", "15", "--step-cpu-us", "0", "--quiet"]
 
@@ -352,6 +352,7 @@ def test_own_log_replay_is_exact_with_contention_on_round_robin_offload(tmp_path
 def test_own_log_replay_is_exact_with_contention_on_pd_offload(tmp_path, sessions, mode):
     from test_multi_replay import assert_replays_exactly
     assert_replays_exactly(tmp_path, sessions, mode, "--prefill-engines", "2", "--decode-engines", "2",
+                           "--router", "round-robin",
                            "--kv-offload-gib", "1", "--kv-offload-gbps", "25", "--contention", "on",
                            "--host-mem-gbps", "30", "--hbm-bw-gbps", "300", "--hbm-interference", "1")
 

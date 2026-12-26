@@ -18,13 +18,13 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.sampling_params import RequestOutputKind, SamplingParams, StructuredOutputsParams
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.engine.core import EngineCore
 
 from augur.cost import CostModel
 from augur.sim.executor import SimContext, SimHardware, make_sim_executor
 from augur.sim.grammar import StructuredOutputsError
 from augur.sim.offload import OffloadLink, SimOffloadWorker
 from augur.sim.tiers import GIB, TierSpec, register_clock
+from augur.sim.vllm_compat import engine_core, received_by_engine, token_ids_as_vllm
 from augur.trace.workload import Call, call_id
 
 # The engine inside a synchronous step (for the step log's clock).
@@ -39,7 +39,7 @@ class EngineSpec:
     max_model_len: int | None = None
     max_num_batched_tokens: int | None = None
     max_num_seqs: int | None = None
-    block_size: int = 16
+    block_size: int | None = None  # None: vLLM's default
     enable_prefix_caching: bool = True
     enable_chunked_prefill: bool = True
     tensor_parallel_size: int = 1
@@ -100,12 +100,12 @@ class _CompilePool:
     def __init__(self, engine: "SimEngine") -> None:
         self.engine = engine
 
-    def submit(self, fn, request) -> Future:
+    def submit(self, fn, request, *args) -> Future:
         f = _GrammarFuture()
         f.ctx = self.engine.ctx
         f.ready_ns = self.engine.grammar_ready_ns(request)
         try:
-            f.set_result(fn(request))
+            f.set_result(fn(request, *args))
         except Exception as e:  # vLLM fails only this request, from the future
             f.set_exception(e)
         return f
@@ -198,8 +198,7 @@ class SimEngine:
             from augur.sim.lmcache import SimLMCacheWorker, clients_from
             connecting = clients_from(lmcache_client)
         with connecting:
-            self.core = EngineCore(self.vllm_config, executor_class=self.vllm_config.parallel_config.distributed_executor_backend,
-                                   log_stats=False)
+            self.core = engine_core(self.vllm_config)
         self.max_model_len = self.vllm_config.model_config.max_model_len
         sc = self.vllm_config.speculative_config
         if sc is not None and sc.method in ("eagle", "eagle3", "mtp") and not hasattr(cost, "durations"):
@@ -229,7 +228,7 @@ class SimEngine:
                                                 replay_same_step=getattr(cost, "reported_this_step", None))
         if lmcache_client is not None:
             # As above: the connector's scheduler half is LMCache's, this is its worker half and the server's copies.
-            lmcache_client.bytes_per_token = self.ctx.kv_block_bytes * spec.tensor_parallel_size // spec.block_size
+            lmcache_client.bytes_per_token = self.ctx.kv_block_bytes * spec.tensor_parallel_size // self.vllm_config.cache_config.block_size
             self.ctx.offload = SimLMCacheWorker(lmcache_client, spec.kv_offload_link, spec.tensor_parallel_size)
         self.lmcache_server = lmcache_server
         self.busy = False
@@ -256,7 +255,8 @@ class SimEngine:
         if hasher is None:
             return []
         from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-        req = SimpleNamespace(all_token_ids=list(token_ids), num_tokens=len(token_ids), block_hashes=[],
+        ids = token_ids_as_vllm(token_ids)
+        req = SimpleNamespace(all_token_ids=ids, _all_token_ids=ids, num_tokens=len(token_ids), block_hashes=[],
                               mm_features=None, lora_request=None, cache_salt=None, prompt_embeds=None)
         return [maybe_convert_block_hash(h) for h in hasher(req)]
 
@@ -316,8 +316,9 @@ class SimEngine:
         return f"augur-{self.engine_id}"
 
     def load(self) -> int:
-        s = self.core.scheduler
-        return len(s.waiting) + len(s.running) + self.admitting
+        """Calls routed here and not finished, as a router in front counts them: vLLM's own running and waiting ones
+        (those holding or waiting for KV from a connector too) and those still in the API server."""
+        return sum(self.core.scheduler.get_request_counts()) + self.admitting
 
     def grammar_ready_ns(self, request) -> int:
         """When the pool finishes compiling this request's grammar. A replay of a real run takes it from the log (the
@@ -354,6 +355,7 @@ class SimEngine:
             sp.verify(self.vllm_config.model_config, self.vllm_config.speculative_config,
                       self.vllm_config.structured_outputs_config, mgr.tokenizer)
             sp.update_from_generation_config(self._generation_config, mgr.tokenizer.eos_token_id)
+            received_by_engine(sp)
         rid = request_id or call.call_id
         if not self.core.scheduler.get_num_unfinished_requests():
             self.last_progress_ns = now_ns

@@ -24,7 +24,7 @@ from augur.verify.replay import (ReplayCost, ReplayRouter, ReplayWorkload, compa
 from test_pd_dp import MOE_CONFIG, MOE_MODEL, RoundCost
 
 MODEL = "Qwen/Qwen3-1.7B"
-BASE = ["--model", MODEL, "--cost", "fixed", "--num-gpu-blocks", "400", "--max-num-seqs", "16",
+BASE = ["--model", MODEL, "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16",
         "--max-model-len", "4096", "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8",
         "--fixed-per-token-us", "15", "--step-cpu-us", "0", "--quiet"]
 SCHEDULING = {"sync": "--no-async-scheduling", "async": "--async-scheduling"}
@@ -87,7 +87,7 @@ def test_pd_replays_its_own_logs_exactly(tmp_path, sessions, mode):
 @pytest.mark.parametrize("mode", SCHEDULING)
 def test_pd_with_offload_replays_its_own_logs_exactly(tmp_path, sessions, mode):
     assert_replays_exactly(tmp_path, sessions, SCHEDULING[mode], "--prefill-engines", "2", "--decode-engines", "2",
-                           "--kv-offload-gib", "1")
+                           "--router", "round-robin", "--kv-offload-gib", "1")
     # offload jobs were logged and re-timed
     jobs = sum("jobs" in json.loads(line) for p in glob.glob(str(tmp_path / "orig.e*.jsonl")) for line in open(p))
     assert jobs > 0
@@ -97,6 +97,20 @@ def test_pd_with_offload_replays_its_own_logs_exactly(tmp_path, sessions, mode):
 def test_round_robin_engines_with_offload_replay_exactly(tmp_path, sessions, mode):
     assert_replays_exactly(tmp_path, sessions, SCHEDULING[mode], "--engines", "2", "--router", "round-robin",
                            "--kv-offload-gib", "1")
+
+
+def test_calls_that_arrive_together_replay_in_the_order_logged(tmp_path):
+    """Two sessions' first calls end in the same step, and their next ones are released at once: s2's before s10's, which
+    is not the order of their names."""
+    path = tmp_path / "together.jsonl"
+    subs = [{"input_toks": 1000, "output_toks": 8, "tool_duration_ns": 0} for _ in range(3)]
+    path.write_text("".join(json.dumps({"session_id": s, "arrival_time_ns": 0, "sub_requests": subs}) + "\n"
+                            for s in ("s2", "s10", "s1")))
+    flags = ("--prefill-engines", "1", "--decode-engines", "1")
+    for name, extra in (("orig", ()), ("rep", ("--replay-durations", str(tmp_path / "orig")))):
+        run(tmp_path, str(path), name, *flags, *extra, "--step-log-vllm", str(tmp_path / name))
+    for engine, r in compare_runs(str(tmp_path / "orig"), str(tmp_path / "rep")).items():
+        assert r["steps_a"] == r["steps_b"] == r["identical_steps"] > 0, (engine, r)
 
 
 def test_a_single_engine_keeps_its_log_name(tmp_path, sessions):
@@ -133,7 +147,7 @@ def dp_cluster(tmp_path, workload, async_scheduling, offload, prefix, replay=Non
     os.environ["AUGUR_STEP_LOG"] = prefix
     spec = EngineSpec(model_dir=model_dir("", MOE_MODEL, str(tmp_path), str(config)), model_name=MOE_MODEL,
                       kv_cache_bytes=1 << 30, max_model_len=4096, max_num_batched_tokens=1024, max_num_seqs=16,
-                      num_gpu_blocks=300, async_scheduling=async_scheduling, data_parallel_size=2, step_log_tag=True,
+                      block_size=16, num_gpu_blocks=300, async_scheduling=async_scheduling, data_parallel_size=2, step_log_tag=True,
                       scheduler_cls="augur.verify.hooks." + ("LoggingAsyncScheduler" if async_scheduling
                                                              else "LoggingScheduler"),
                       kv_offload_gib=1 if offload else None,

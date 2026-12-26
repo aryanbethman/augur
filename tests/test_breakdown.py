@@ -124,7 +124,7 @@ def test_summarize_uses_vllm_definitions():
 def test_augurs_own_run_has_no_error_to_split(tmp_path, workload, mode):
     """Taken as the real run, augur's own run (its log, its CSV) must be reproduced by the replay, the retimed
     timeline and the run with its arrivals, once put on the client's side: every part is zero."""
-    args = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--num-gpu-blocks", "600", "--max-model-len", "8192",
+    args = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--max-model-len", "8192",
             "--max-num-seqs", "16", "--max-num-batched-tokens", "512", "--no-recorded-outputs", "--quiet", mode]
     own = str(tmp_path / "own.csv")
     with redirect_stdout(io.StringIO()):
@@ -132,7 +132,7 @@ def test_augurs_own_run_has_no_error_to_split(tmp_path, workload, mode):
     (log_path,) = glob.glob(str(tmp_path / "own.*.jsonl"))
     with redirect_stdout(io.StringIO()):
         assert B.main(["--log", log_path, "--real", own, "--workload", workload, "--model", "Qwen/Qwen3-1.7B",
-                       "--max-num-seqs", "16", "--max-num-batched-tokens", "512", "--num-gpu-blocks", "600",
+                       "--max-num-seqs", "16", "--max-num-batched-tokens", "512", "--block-size", "16", "--num-gpu-blocks", "600",
                        "--no-recorded-outputs", "--csv", str(tmp_path / "b.csv")]) == 0
     with open(tmp_path / "b.csv") as f:
         rows = list(csv.DictReader(f))

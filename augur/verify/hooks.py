@@ -96,10 +96,10 @@ class _LoggingMixin:
         prices the wait itself, so its pool is not timed)."""
         create = manager._create_grammar
 
-        def timed(request):
+        def timed(request, *args):
             t = CLOCK("grammar")
             try:
-                return create(request)
+                return create(request, *args)
             finally:
                 log = self._logger()
                 if log and isinstance(manager.executor, ThreadPoolExecutor):

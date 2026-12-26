@@ -111,7 +111,7 @@ def test_the_engine_fills_shared_kv_from_block_ids(workload, monkeypatch):
     seen = []
     step = TableCost.step_ns
     monkeypatch.setattr(TableCost, "step_ns", lambda self, shape: (seen.append(shape), step(self, shape))[1])
-    argv = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
+    argv = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
             "--max-model-len", "8192", "--max-num-batched-tokens", "512", "--no-recorded-outputs",
             "--no-async-scheduling", "--quiet", "--workload", workload]
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "WARNING")
@@ -130,7 +130,7 @@ def test_the_engine_does_not_look_at_blocks_without_a_model_for_them(workload, m
     seen = []
     step = TableCost.step_ns
     monkeypatch.setattr(TableCost, "step_ns", lambda self, shape: (seen.append(shape), step(self, shape))[1])
-    argv = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--profile", str(plain), "--num-gpu-blocks", "600",
+    argv = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--profile", str(plain), "--block-size", "16", "--num-gpu-blocks", "600",
             "--max-num-seqs", "16", "--max-model-len", "8192", "--max-num-batched-tokens", "512",
             "--no-recorded-outputs", "--no-async-scheduling", "--quiet", "--workload", workload, "--output", os.devnull]
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "WARNING")
@@ -145,7 +145,7 @@ def test_no_shared_kv_prices_as_a_profile_without_the_model(workload, monkeypatc
     p = load_profile()
     del p["shared_kv"]
     plain = save_profile(p, tmp_path / "plain.json.gz")
-    argv = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
+    argv = ["--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16",
             "--max-model-len", "8192", "--max-num-batched-tokens", "512", "--no-recorded-outputs",
             "--no-async-scheduling", "--quiet", "--workload", workload]
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "WARNING")

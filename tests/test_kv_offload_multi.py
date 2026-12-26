@@ -152,7 +152,7 @@ def test_kv_aware_active_prefill_steers_a_burst_away_from_a_loaded_engine():
 
 def spec_for(tmp_path, **kw):
     return EngineSpec(model_dir=model_dir("", MODEL, str(tmp_path), None), model_name=MODEL, kv_cache_bytes=1 << 30,
-                      max_model_len=4096, max_num_batched_tokens=1024, max_num_seqs=16, num_gpu_blocks=400, **kw)
+                      max_model_len=4096, max_num_batched_tokens=1024, max_num_seqs=16, block_size=16, num_gpu_blocks=400, **kw)
 
 
 def run_cluster(tmp_path, workload, router, n=2, **kw):
@@ -190,7 +190,7 @@ def test_kv_aware_runs_repeat_exactly(tmp_path, sessions):
 
 # ---- KV offload with prefill/decode and with DP ------------------------------
 
-PD = ["--model", MODEL, "--cost", "fixed", "--prefill-engines", "1", "--decode-engines", "1", "--num-gpu-blocks", "400",
+PD = ["--model", MODEL, "--cost", "fixed", "--prefill-engines", "1", "--decode-engines", "1", "--block-size", "16", "--num-gpu-blocks", "400",
       "--max-num-seqs", "16", "--max-model-len", "4096", "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8",
       "--fixed-per-token-us", "15", "--step-cpu-us", "0", "--quiet"]
 SCHEDULING = {"sync": "--no-async-scheduling", "async": "--async-scheduling"}
@@ -247,7 +247,7 @@ def dp_run(tmp_path, workload, async_scheduling, offload):
     config.write_text(json.dumps(MOE_CONFIG))
     spec = EngineSpec(model_dir=model_dir("", MOE_MODEL, str(tmp_path), str(config)), model_name=MOE_MODEL,
                       kv_cache_bytes=1 << 30, max_model_len=4096, max_num_batched_tokens=1024, max_num_seqs=16,
-                      num_gpu_blocks=300, async_scheduling=async_scheduling, data_parallel_size=2,
+                      block_size=16, num_gpu_blocks=300, async_scheduling=async_scheduling, data_parallel_size=2,
                       kv_offload_gib=1 if offload else None,
                       kv_offload_link=OffloadLink(gbps=64, latency_ns=20_000) if offload else None)
     cost = RoundCost(base_ns=8_000_000)

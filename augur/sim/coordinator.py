@@ -389,6 +389,9 @@ class Coordinator:
                     self.router.first_token(self._calls[cid], self.now)
                 rec.token_times.extend([self.now + self.delivery_latency_ns] * len(o.new_token_ids))
                 if o.finish_reason is not None:
+                    if not rec.token_times:
+                        raise RuntimeError(f"{cid}: vLLM ended the request without a token ({o.finish_reason}): "
+                                           "its log above says why")
                     self._finish(cid, rec, eng)
         if eng.core.scheduler.get_num_unfinished_requests() == 0 and eng.idle_since is None:
             # Idle from the moment its last step completes, before any session

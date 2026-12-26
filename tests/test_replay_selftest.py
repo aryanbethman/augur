@@ -16,7 +16,7 @@ from augur.verify.replay import compare
 
 # Small KV cache and batch limits, so runs queue, chunk prefills and preempt.
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "600", "--max-model-len", "8192", "--max-num-seqs", "16",
+        "--block-size", "16", "--num-gpu-blocks", "600", "--max-model-len", "8192", "--max-num-seqs", "16",
         "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-recorded-outputs", "--quiet"]
 

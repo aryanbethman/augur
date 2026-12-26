@@ -10,7 +10,7 @@ pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
 
 from augur import cli  # noqa: E402
 
-BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--fixed-step-ms", "8", "--num-gpu-blocks", "300", "--max-num-seqs", "16",
+BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--fixed-step-ms", "8", "--block-size", "16", "--num-gpu-blocks", "300", "--max-num-seqs", "16",
         "--max-model-len", "4096", "--max-num-batched-tokens", "2048", "--quiet", "--kv-offload-gbps", "12"]
 GIB_PER_CHUNK = 256 * 2 * 28 * 8 * 128 * 2 / 2**30  # Qwen3-1.7B: K and V, 28 layers, 8 heads of 128, bf16
 CHUNKS = 8  # full 256-token chunks in a session's last prompt (2,260 tokens)
@@ -105,7 +105,7 @@ def test_a_load_takes_the_link_and_the_lookup_time(monkeypatch, tmp_path):
     trace = tmp_path / "aba.jsonl"
     trace.write_text("".join(json.dumps({"input_toks": 1040, "output_toks": 1, "input_tok_ids": p, "arrival_time_ns": t * 10**9})
                              + "\n" for t, p in enumerate((a, b, a))))
-    base = ("--workload", str(trace), "--num-gpu-blocks", "70", "--max-model-len", "1100", "--lmcache-gib", "1", "--no-async-scheduling",
+    base = ("--workload", str(trace), "--block-size", "16", "--num-gpu-blocks", "70", "--max-model-len", "1100", "--lmcache-gib", "1", "--no-async-scheduling",
             "--step-cpu-us", "0", "--frontend-latency-ms", "0", "--frontend-us-per-token", "0", "--delivery-latency-ms", "0")
     ttft = {}
     for gbps in ("1", "10"):

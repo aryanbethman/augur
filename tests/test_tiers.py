@@ -9,12 +9,19 @@ import os
 import random
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from vllm.v1.kv_offload.base import LookupResult, ReqContext
 from vllm.v1.kv_offload.tiering.base import TransferJob
+
+try:
+    from vllm.v1.kv_offload.tiering.base import ParentContext
+    from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+except ImportError:
+    ParentContext = None  # before vLLM 0.36
 
 from augur.cost.profiles import default_fork
 from augur.sim.tiers import TIER_PRESETS, SimMemoryTier, TierSpec, register_clock
@@ -33,7 +40,11 @@ def make_tier(capacity_chunks=4, gbps=NS, latency_ns=LAT):
     key = f"test-{id(clock)}"
     register_clock(key, clock)
     view = memoryview(np.zeros((8, CHUNK), dtype=np.int8))
-    tier = SimMemoryTier(offloading_spec=None, primary_kv_view=view, tier_type="SimMemoryTier", name="cxl",
+    if ParentContext is None:
+        of_vllm = {"primary_kv_view": view}
+    else:  # vLLM 0.36
+        of_vllm = {"parent_ctx": ParentContext(lock=threading.Lock(), kv_view=view)}
+    tier = SimMemoryTier(offloading_spec=None, **of_vllm, tier_type="SimMemoryTier", name="cxl",
                          capacity_bytes=capacity_chunks * CHUNK, gbps=gbps, latency_ns=latency_ns, clock=key)
     return tier, clock
 
@@ -42,8 +53,11 @@ _ids = iter(range(1, 1_000_000))
 
 
 def job(keys, promotion=False):
-    return TransferJob(job_id=next(_ids), keys=list(keys), chunk_ids=np.arange(len(keys), dtype=np.int32),
-                       is_promotion=promotion, req_context=ReqContext(req_id="r"))
+    ids, ctx = np.arange(len(keys), dtype=np.int32), ReqContext(req_id="r")
+    if ParentContext is None:
+        return TransferJob(job_id=next(_ids), keys=list(keys), chunk_ids=ids, is_promotion=promotion, req_context=ctx)
+    slots = {"alloc_fn": lambda k, _: (k, ids)} if promotion else {"chunk_ids": ids}  # a promotion takes its slots late
+    return TieringTransferJob(next(_ids), ctx, list(keys), promotion, **slots)
 
 
 def finished(tier, clock, at):
@@ -194,7 +208,7 @@ def test_tier_spec_rejects_malformed_text(text):
 # ---- whole runs -----------------------------------------------------------------
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "400", "--max-num-seqs", "16", "--max-model-len", "4096",
+        "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16", "--max-model-len", "4096",
         "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 SMALL_CPU = ["--kv-offload-gib", "0.3"]  # 175 chunks of 1.75 MiB: one context fits, ten (~780 chunks) do not
@@ -256,6 +270,7 @@ def test_cxl_by_name_runs_as_the_forks_cxl_numbers(tmp_path, sessions):
     assert named == explicit
 
 
+@pytest.mark.skipif(ParentContext is not None, reason="vLLM 0.36 recomputes what it cannot promote in time")
 def test_a_slower_tier_makes_calls_slower(tmp_path, sessions):
     fast = run(tmp_path, sessions, "fast", *SMALL_CPU, "--kv-offload-tier", "cxl:2:100")
     slow = run(tmp_path, sessions, "slow", *SMALL_CPU, "--kv-offload-tier", "cxl:2:0.05")
@@ -293,6 +308,14 @@ def test_tiers_leave_no_shared_memory_files(tmp_path, sessions):
     assert set(glob.glob("/dev/shm/vllm_offload_*")) == before
 
 
+@pytest.mark.skipif(ParentContext is None, reason="vLLM before 0.36 promotes and evicts such a request's chunks forever")
+def test_a_request_too_big_for_the_cpu_tier_is_recomputed(sessions):
+    """Newer vLLM gives each request a promotion budget, so the livelock below is gone."""
+    r = augur("--workload", sessions, *TOO_SMALL_CPU, "--kv-offload-tier", "cxl:2:30:250")
+    assert r.returncode == 0, r.stderr[-2000:]
+
+
+@pytest.mark.skipif(ParentContext is not None, reason="vLLM 0.36 no longer livelocks here (the test above)")
 def test_an_engine_that_stops_scheduling_is_reported_not_left_spinning(sessions):
     # Regression (2026-11-18): with a CPU tier smaller than one request's context, vLLM's tiering promotes
     # the request's chunks from the CXL tier and evicts them again to promote the rest, forever; the run

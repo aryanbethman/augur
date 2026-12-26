@@ -8,7 +8,7 @@ import pytest
 from augur import cli
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--max-model-len", "8192", "--quiet"]
-FIXED = ["--cost", "fixed", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-num-batched-tokens", "512"]
+FIXED = ["--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-num-batched-tokens", "512"]
 
 
 def simulate(capsys, tmp_path, *args):
@@ -28,7 +28,7 @@ def test_groups_like_the_run_change_nothing(capsys, tmp_path, workload):
 
 
 def test_each_group_has_its_own_gpu_memory_and_batch_limits(capsys, tmp_path, workload):
-    s, _, rows = simulate(capsys, tmp_path, *BASE, "--hardware", "RTX4060Ti", "--num-gpu-blocks", "600", "--workload", workload,
+    s, _, rows = simulate(capsys, tmp_path, *BASE, "--hardware", "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--workload", workload,
                           "--router", "round-robin", "--engine-group", "1", "--engine-group", "2 --hardware H100 --cost roofline")
     small, big = s["engine_groups"]
     assert (small["hardware"], big["hardware"]) == ("RTX4060Ti", "H100")

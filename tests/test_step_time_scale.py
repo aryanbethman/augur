@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+        "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
         "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-recorded-outputs", "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 

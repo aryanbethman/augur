@@ -54,7 +54,7 @@ def test_preempted_request_goes_back_to_the_front_of_a_sorted_queue():
 @pytest.mark.parametrize("name", ["ShortestPromptFirst", "DeadlineFirst", "AgingShortestFirst"])
 def test_augur_runs_the_scheduler(tmp_path, workload, name):
     out = tmp_path / "out.csv"
-    assert main(["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--num-gpu-blocks", "600", "--max-model-len", "8192",
+    assert main(["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-model-len", "8192",
                  "--fixed-step-ms", "8", "--fixed-per-token-us", "15", "--no-recorded-outputs", "--quiet",
                  "--num-entries", "12", "--workload", workload, "--output", str(out),
                  "--scheduler-cls", f"scheduler_policies.{name}AsyncScheduler"]) == 0

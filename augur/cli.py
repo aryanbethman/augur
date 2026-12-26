@@ -247,7 +247,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="default: what `vllm serve` picks for the simulated GPU (--hbm-gb, --hardware)")
     p.add_argument("--max-num-seqs", type=int, default=None,
                    help="default: what `vllm serve` picks for the simulated GPU (--hbm-gb, --hardware)")
-    p.add_argument("--block-size", type=int, default=16)
+    p.add_argument("--block-size", type=int, default=None,
+                   help="tokens per KV block (default: the installed vLLM's own, 16 in 0.33 and 64 in 0.36)")
     p.add_argument("--scheduler-cls", default=None, metavar="DOTTED.PATH",
                    help="a vLLM scheduler class (a Scheduler subclass, or AsyncScheduler with --async-scheduling) to "
                         "decide every step; --step-log-vllm still logs (the class is wrapped)")
@@ -299,8 +300,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="serve the workload's structured-output constraints (a call's `structured_outputs`: json, "
                         "regex, choice, grammar) through vLLM's own xgrammar path: requests wait for their grammar "
                         "to compile, each step builds the grammar bitmasks, and a call ends at its grammar's stop "
-                        "token or its output_toks. Not with --dp, prefill/decode engines or speculative "
-                        "decoding")
+                        "token or its output_toks. With speculation, only ngram drafting")
     p.add_argument("--tokenizer", default=None,
                    help="with --structured-outputs: the tokenizer (and generation config) xgrammar compiles against, "
                         "a local directory or a model in the local Hugging Face cache (default: --model)")
@@ -848,6 +848,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
+    if a.block_size is None:
+        from vllm.config import CacheConfig
+        a.block_size = CacheConfig.DEFAULT_BLOCK_SIZE
     cpu_flags = (a.cpu_mem_bw, a.cpu_mem_latency_ns)
     a.cpu_mem_bw = 256.0 if a.cpu_mem_bw is None else a.cpu_mem_bw
     a.cpu_mem_latency_ns = 0 if a.cpu_mem_latency_ns is None else a.cpu_mem_latency_ns
@@ -859,9 +862,10 @@ def main(argv: list[str] | None = None) -> int:
         print("augur: PD needs both --prefill-engines and --decode-engines", file=sys.stderr)
         return 2
     if a.structured_outputs:
-        for flag, used in (("--dp", a.dp > 1),
-                           ("prefill/decode engines", bool(a.prefill_engines)),
-                           ("speculative decoding", bool(a.num_speculative_tokens))):
+        drafting = bool(a.num_speculative_tokens)
+        for flag, used in (("EAGLE or MTP drafting (only ngram, whose drafts are real tokens)",
+                            drafting and a.speculative_method != "ngram"),
+                           ("--spec-rate-only", drafting and a.spec_rate_only)):
             if used:
                 print(f"augur: --structured-outputs does not support {flag} yet", file=sys.stderr)
                 return 2
@@ -976,19 +980,19 @@ def main(argv: list[str] | None = None) -> int:
             st.cost.max_num_batched_tokens = engines[of.index(g)].vllm_config.scheduler_config.max_num_batched_tokens
     from augur.sim.coordinator import PDLink
     replaying = bool(a.replay_durations or a.replay_arrivals)  # arrival times are engine-side: no client latencies
-    if a.lmcache_gib is not None and a.filler_vocab is None:
-        a.filler_vocab = 150_000  # LMCache packs a token id in 32 bits: the default filler ids do not fit
+    int32_filler = True if a.lmcache_gib is not None else None
     if replaying:
         from augur.verify.replay import ReplayWorkload
         workload = ReplayWorkload(a.workload, max_entries=a.num_entries,
                                   log_path=a.replay_durations or a.replay_arrivals,
                                   log_paths=replay_logs if replay_costs and a.num_engines > 1 else None,
                                   recorded_outputs=not a.no_recorded_outputs, filler_vocab=a.filler_vocab,
-                                  output_tokens=a.replay_tokens)
+                                  output_tokens=a.replay_tokens, int32_filler=int32_filler)
     else:
         workload = Workload(a.workload, max_entries=a.num_entries, recorded_outputs=not a.no_recorded_outputs,
                             filler_vocab=a.filler_vocab, output_tokens=a.replay_tokens,
-                            replicas=a.replicate_sessions, replica_jitter_s=a.replicate_jitter_s)
+                            replicas=a.replicate_sessions, replica_jitter_s=a.replicate_jitter_s,
+                            int32_filler=int32_filler)
     router_options = dict(seed=a.router_seed, cache_threshold=a.router_cache_threshold,
                           balance_abs_threshold=a.router_balance_abs_threshold,
                           balance_rel_threshold=a.router_balance_rel_threshold,

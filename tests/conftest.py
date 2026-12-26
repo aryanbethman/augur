@@ -3,6 +3,8 @@ import random
 
 import pytest
 
+import augur.sim  # noqa: F401  before any test imports vLLM: a machine with no GPU needs augur's platform
+
 N_REQUESTS = 60
 
 

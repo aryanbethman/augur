@@ -25,20 +25,18 @@ import zlib
 
 import numpy as np
 
-from vllm.config import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorMetadata,
     MultiKVConnectorWorkerMetadata,
 )
-from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.executor.abstract import Executor
-from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 
 from augur.cost import CostModel, SeqWork, StepShape, adjust_gpu_ns
 from augur.sim.draft import draft_kv_spec
 from augur.sim.kvspec import layer_kv_specs
 from augur.sim.ngram import Context, NgramDrafter
+from augur.sim.vllm_compat import graph_dispatcher, model_output, spec_of
 from augur.trace.workload import call_id
 from augur.verify.prefix_share import shared_tokens
 
@@ -159,19 +157,11 @@ class SimWorker:
         self.reqs: dict[str, _ReqState] = {}
         # vLLM's own CUDA-graph dispatcher decides how far each forward pass is
         # padded, as in the GPU model runner (uniform decode: one token per request).
-        self.cudagraph = CudagraphDispatcher(vllm_config)
-        mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
-        q = 1 + ctx.spec_k
-        try:
-            self.cudagraph.initialize_cudagraph_keys(mode, uniform_decode_query_len=q)
-        except AssertionError:
-            # A query length that does not divide the capture sizes (k = 2, 4, 5 ...): vLLM's v1 runner rounds the
-            # sizes up to multiples of it (CompilationConfig.adjust_cudagraph_sizes_for_spec_decode).
-            vllm_config.compilation_config.adjust_cudagraph_sizes_for_spec_decode(q)
-            self.cudagraph = CudagraphDispatcher(vllm_config)
-            self.cudagraph.initialize_cudagraph_keys(mode, uniform_decode_query_len=q)
+        self.cudagraph = graph_dispatcher(vllm_config, 1 + ctx.spec_k)
         self._step = 0
         self.structured: set[str] = set()  # requests that sample under a grammar
+        self._grammar_drafts: dict[str, list[int]] = {}  # request under a grammar -> drafts for its next step
+        self._scheduled_drafts: dict | None = None  # this step's scheduled_spec_decode_tokens, vLLM's own dict
         self._structured_rows: list[tuple[int, str, int]] = []  # this step: (index in the output, request, outputs before)
         sc = vllm_config.speculative_config
         faithful = sc is not None and sc.method == "ngram" and not ctx.spec_rate_only
@@ -179,20 +169,37 @@ class SimWorker:
 
     def _track(self, rid: str, st: _ReqState, ids) -> None:
         """Token-faithful ngram: follow the request's real context (``ids``: its prompt and the outputs so far)."""
-        if self.ngram is not None and rid in self.ctx.recorded:
-            st.context = Context(ids, spare=len(self.ctx.output_ids[rid]) - st.num_output + self.ngram.k)
+        if self.ngram is not None and (rid in self.ctx.recorded or rid in self.structured):
+            st.context = Context(ids, spare=max(len(self.ctx.output_ids[rid]) - st.num_output, 0) + self.ngram.k)
 
     # ---- start-up -------------------------------------------------------
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_spec(self) -> dict:
         layers = layer_kv_specs(self.vllm_config)
-        self.ctx.kv_block_bytes = sum(spec.page_size_bytes for spec in layers.values())
+        self.ctx.kv_block_bytes = sum(spec_of(layer).page_size_bytes for layer in layers.values())
         # EAGLE / MTP layers take KV next to the target's.
         draft = draft_kv_spec(self.vllm_config, layers)
         if draft is not None:
             draft_spec, n_draft = draft
-            self.ctx.kv_block_bytes += draft_spec.page_size_bytes * n_draft
+            self.ctx.kv_block_bytes += spec_of(draft_spec).page_size_bytes * n_draft
             layers.update({f"draft.layers.{i}.self_attn.attn": draft_spec for i in range(n_draft)})
         return layers
+
+    get_kv_cache_layer_configs = get_kv_cache_spec  # its name in vLLM 0.36
+
+    def extensible_kv_cache_unsupported_reason(self) -> str:
+        return "simulated"  # else 0.36 sizes the cache from the memory it measures after warm-up
+
+    def disable_extensible_kv_cache(self) -> None:
+        return None
+
+    def notify_kv_cache_ready(self) -> None:
+        return None
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        return None
+
+    def set_mamba_block_size(self, mamba_block_size: int) -> None:
+        self.vllm_config.cache_config.mamba_block_size = mamba_block_size
 
     def get_supported_kv_cache_layouts(self) -> list[str]:
         return ["NHD"]
@@ -266,27 +273,55 @@ class SimWorker:
         call has one (it must be allowed), else a deterministic pick among the lowest-id allowed tokens. A grammar that
         is complete allows only its stop tokens, which then end the call as in vLLM. Called by: SimExecutor.sample_tokens."""
         rows = {r: i for i, r in enumerate(grammar_output.structured_output_request_ids)} if grammar_output else {}
+        self._grammar_drafts = {}
+        stride = 1 + self.ctx.spec_k  # speculating, vLLM gives a request one bitmask row per draft and one for the next token
         for index, rid, n_before in self._structured_rows:
             if rid not in rows:
                 # Async scheduling queued this step before the previous one's stop token finished the request;
                 # vLLM drops the output of a request it no longer holds, and builds no bitmask row for it.
                 out.sampled_token_ids[index] = [SYNTHETIC_TOKEN]
                 continue
-            mask = grammar_output.grammar_bitmask[rows[rid]]
-            rec = self.ctx.output_ids[rid]
-            if rid in self.ctx.recorded and n_before < len(rec):
-                tok = rec[n_before]
-                if not (int(mask[tok >> 5]) >> (tok & 31)) & 1:
-                    raise RuntimeError(f"{rid}: recorded output token {tok} (number {n_before}) is not allowed by its "
-                                       "grammar: the recorded tokens do not come from a run under this constraint")
-            else:
-                allowed = np.flatnonzero(np.unpackbits(mask.view(np.uint8), bitorder="little"))[:GRAMMAR_CHOICES]
-                tok = int(allowed[zlib.crc32(f"{rid}/{n_before}".encode()) % len(allowed)])
-            out.sampled_token_ids[index] = [tok]
+            first = rows[rid] * stride
+            # The drafts as vLLM's grammar check left them (async scheduling fills them in after the launch).
+            drafts = list((self._scheduled_drafts or {}).get(rid, ())) if self.ctx.spec_k else []
+            usable = drafts.index(-1) if -1 in drafts else len(drafts)  # -1: a draft the grammar check took out
+            toks: list[int] = []
+            for i in range(usable + 1):
+                toks.append(self._grammar_token(rid, n_before + i, grammar_output.grammar_bitmask[first + i]))
+                if i == usable or drafts[i] != toks[-1]:
+                    break  # a draft is accepted when it is the token the model would have sampled there
+            out.sampled_token_ids[index] = toks
+            st = self.reqs.get(rid)
+            if self.ctx.spec_k and st is not None:
+                st.num_output += len(toks)
+                st.context.append(toks)
+                self._grammar_drafts[rid] = self.ngram.propose([st.context])[0]
         self._structured_rows = []
 
+    def _grammar_token(self, rid: str, n: int, mask) -> int:
+        """Output token number ``n`` of a request under a grammar that allows ``mask``. It depends on nothing else, so
+        speculation changes when a token comes, never which. Called by: sample_structured."""
+        rec = self.ctx.output_ids[rid]
+        if rid in self.ctx.recorded and n < len(rec):
+            tok = rec[n]
+            if not (int(mask[tok >> 5]) >> (tok & 31)) & 1:
+                raise RuntimeError(f"{rid}: recorded output token {tok} (number {n}) is not allowed by its "
+                                   "grammar: the recorded tokens do not come from a run under this constraint")
+            return tok
+        allowed = np.flatnonzero(np.unpackbits(mask.view(np.uint8), bitorder="little"))[:GRAMMAR_CHOICES]
+        return int(allowed[zlib.crc32(f"{call_id(rid)}/{n}".encode()) % len(allowed)])  # the same on both PD halves
+
     def take_draft_token_ids(self):
+        """The drafts proposed after the last step that sampled. Synchronous: all of them, for the next schedule. Async:
+        vLLM asks only for requests under a grammar, once the next step is launched (its drafts are placeholders until
+        checked against the grammar), so what that launch left in ``pending_drafts`` is not it."""
         out, self.ctx.pending_drafts = self.ctx.pending_drafts, None
+        if self.ctx.async_cpu:
+            out = None
+        if self._grammar_drafts:
+            out = out or DraftTokenIds(req_ids=[], draft_token_ids=[])
+            out.req_ids.extend(self._grammar_drafts)
+            out.draft_token_ids.extend(self._grammar_drafts.values())
         return out
 
     # ---- steps -----------------------------------------------------------
@@ -346,7 +381,7 @@ class SimWorker:
         cr = so.scheduled_cached_reqs
         for i, rid in enumerate(cr.req_ids):
             st = self.reqs.get(rid)
-            if st is None or rid in cr.resumed_req_ids:
+            if st is None or rid in getattr(cr, "resumed_req_ids", ()):  # 0.36 resumes them as new requests
                 # Resumed after preemption: the scheduler tells us how far it got.
                 all_ids = cr.all_token_ids.get(rid) if cr.all_token_ids else None
                 n_out = cr.num_output_tokens[i]
@@ -364,11 +399,12 @@ class SimWorker:
         drafts_next: dict[str, list[int]] = {}
         proposing: list[tuple[str, _ReqState]] = []  # token-faithful ngram: requests that emit this step
         self._structured_rows = []
-        spec = so.scheduled_spec_decode_tokens or {}
+        spec = self._scheduled_drafts = so.scheduled_spec_decode_tokens or {}
         self._step += 1
         shared = shared_tokens([(rid, self.reqs[rid].blocks, before) for rid, before, n in work
                                 if n == 1 or (spec.get(rid) and n == 1 + len(spec[rid]))],
                                self.vllm_config.cache_config.block_size) if track else {}
+        grammar_rows = 0  # bitmask rows vLLM fills this step
         replay = self._replay_step()  # the cost model advances only after this loop
         for rid, before, num_new in work:
             st = self.reqs[rid]
@@ -382,7 +418,14 @@ class SimWorker:
             seqs.append(SeqWork(num_new=num_new, num_computed_before=before, is_decode=is_decode,
                                 shared_kv=shared.get(rid, 0)))
             req_ids.append(rid)
-            if before + num_new >= known + n_draft:
+            if before + num_new >= known + n_draft and rid in self.structured:
+                # Its tokens (and next drafts) are chosen in sample_tokens, from the grammar's bitmask.
+                self._structured_rows.append((len(sampled), rid, st.num_output))
+                grammar_rows += 1 + n_draft
+                if not self.ctx.spec_k:
+                    st.num_output += 1
+                sampled.append([SYNTHETIC_TOKEN])
+            elif before + num_new >= known + n_draft:
                 rec = self.ctx.output_ids.get(rid)
                 # Speculative decoding: each draft is accepted with the given
                 # rate until the first rejection, then one more token is
@@ -408,8 +451,6 @@ class SimWorker:
                     n_emit = min(n_emit, max(len(rec) - st.num_output, 1))
                 toks = [rec[st.num_output + i] if rec and st.num_output + i < len(rec) else SYNTHETIC_TOKEN
                         for i in range(n_emit)]
-                if rid in self.structured:  # the token is chosen in sample_tokens, from the grammar's bitmask
-                    self._structured_rows.append((len(sampled), rid, st.num_output))
                 st.num_output += n_emit
                 sampled.append(toks)
                 if faithful:
@@ -448,6 +489,7 @@ class SimWorker:
             self.ctx.last_step_ns = 0
             # DP: the round's GPU time comes later; the CPU time is known now.
             self.ctx.last_cpu_ns = (self.ctx.cpu_fixed_ns + self.ctx.cpu_per_request_ns * len(seqs)) if seqs else 0
+            self.ctx.last_cpu_ns += self.ctx.grammar_step_ns * grammar_rows
             if offload_meta is not None:
                 # A DP round is priced after every rank has stepped: the rank's
                 # loads are committed then (sync), or start at the launch (async).
@@ -469,7 +511,7 @@ class SimWorker:
             if self.ctx.net is not None and not replayed:
                 gpu = round(gpu * self.ctx.interference_factor(shape))
             cpu = (self.ctx.cpu_fixed_ns + self.ctx.cpu_per_request_ns * len(seqs)) if seqs else 0
-            cpu += self.ctx.grammar_step_ns * len(self._structured_rows)
+            cpu += self.ctx.grammar_step_ns * grammar_rows
             if not replayed:  # a replayed duration already holds its stalls
                 cpu += forward_ready - self.ctx.now_ns  # offload waits (flushed stores, sync loads) hold the step
             self.ctx.last_cpu_ns = cpu
@@ -481,12 +523,7 @@ class SimWorker:
         # follows is for the batch launched before, done when the GPU frees.
         self.ctx.tier_clock_ns = (self.ctx.gpu_free_ns if self.ctx.async_cpu
                                   else self.ctx.now_ns + self.ctx.last_step_ns)
-        return ModelRunnerOutput(
-            req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
-            sampled_token_ids=sampled,
-            kv_connector_output=kvo,
-        )
+        return model_output(req_ids, sampled, kvo)
 
 
 def make_sim_executor(ctx: SimContext) -> type[Executor]:
@@ -539,8 +576,8 @@ def make_sim_executor(ctx: SimContext) -> type[Executor]:
                 return fut
             return out
 
-        def compile_or_warm_up_model(self) -> None:
-            return None
+        def compile_or_warm_up_model(self) -> list:
+            return []
 
         def check_health(self) -> None:
             return None

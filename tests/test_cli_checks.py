@@ -11,7 +11,7 @@ import pytest
 from augur.cli import main
 
 MODEL = "Qwen/Qwen3-1.7B"
-RUN = ["--model", MODEL, "--cost", "fixed", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+RUN = ["--model", MODEL, "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
        "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--step-cpu-us", "0", "--quiet"]
 
 

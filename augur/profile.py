@@ -450,7 +450,12 @@ def run(a, stages: list[str], work: Path) -> int:
         if dry:
             print("[check] dry run: nvidia-smi and vLLM not queried")
         else:
-            gpus = gpu_info()
+            try:
+                gpus = gpu_info()
+            except ProfileError as e:
+                if stages != ["convert"]:
+                    raise
+                print(f"[check] converting without one ({e})")
             print(f"[check] GPUs: " + "; ".join(f"{g['index']}: {g['name']} {g['memory_gib']} GiB" for g in gpus))
             ver = subprocess.run([a.python, "-c", "import vllm; print(vllm.__version__)"], capture_output=True,
                                  text=True)
