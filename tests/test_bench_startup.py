@@ -49,7 +49,7 @@ def test_bench_removes_its_working_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "_arrival_offsets", lambda requests, args: [])
     monkeypatch.setattr(bench, "_run", failed_run)
     assert bench.main(["--model", "m", "--dataset-name", "random", "--num-prompts", "1"]) == 3
-    assert seen == [True] and list(tmp_path.iterdir()) == []
+    assert seen == [True] and list(tmp_path.glob("augur-bench-*")) == []  # vLLM may leave a folder of its own
 
 
 def test_bench_step_logs_hold_the_reported_run_only(monkeypatch):

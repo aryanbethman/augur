@@ -11,6 +11,7 @@ dependencies = ["vllm==0.33.0"]
 
 [project.optional-dependencies]
 llmservingsim = ["pandas", "pyyaml", "rich", "scipy"]
+lmcache = ["lmcache>=0.5.9"]
 test = ["pytest"]
 
 [project.scripts]

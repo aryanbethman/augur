@@ -30,7 +30,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorMetadata,
     MultiKVConnectorWorkerMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import OffloadingConnectorMetadata
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -236,7 +235,9 @@ class SimWorker:
         finished_recving, worker_meta = ctx.offload.post_forward(meta, forward_end_ns=forward_end,
                                                                  poll_ns=forward_ready)
         ctx.last_delivered = ctx.last_delivered or bool(finished_recving)
-        if not finished_recving and worker_meta is None:
+        sent = ctx.offload.finished_sending
+        ctx.last_delivered = ctx.last_delivered or bool(sent)
+        if not finished_recving and worker_meta is None and not sent:
             return kvo
         if slot is not None and worker_meta is not None:
             # MultiConnector hands each child its own slot of the worker metadata.
@@ -244,20 +245,21 @@ class SimWorker:
             worker_meta = MultiKVConnectorWorkerMetadata(
                 metadata=tuple(worker_meta if i == slot else None for i in range(width)))
         recv = set(finished_recving) | (set(kvo.finished_recving) if kvo is not None and kvo.finished_recving else set())
-        return KVConnectorOutput(finished_sending=kvo.finished_sending if kvo is not None else None,
+        sent = set(sent) | (set(kvo.finished_sending) if kvo is not None and kvo.finished_sending else set())
+        return KVConnectorOutput(finished_sending=sent or None,
                                  finished_recving=recv or None, kv_connector_worker_meta=worker_meta)
 
-    @staticmethod
-    def _split_connector_meta(meta):
+    def _split_connector_meta(self, meta):
         """(offload metadata or None, its slot in a MultiConnector's metadata or None, the metadata
         of every connector). A single connector's metadata is not wrapped."""
+        kind = self.ctx.offload.metadata_type if self.ctx.offload is not None else ()
         if isinstance(meta, MultiKVConnectorMetadata):
             kids = list(meta.metadata)
             for i, m in enumerate(kids):
-                if isinstance(m, OffloadingConnectorMetadata):
+                if isinstance(m, kind):
                     return m, i, kids
             return None, None, kids
-        return (meta if isinstance(meta, OffloadingConnectorMetadata) else None), None, [meta]
+        return (meta if isinstance(meta, kind) else None), None, [meta]
 
     def sample_structured(self, out: ModelRunnerOutput, grammar_output) -> None:
         """The tokens of requests sampling under a grammar, once vLLM's bitmask is known: the recorded token if the
@@ -292,6 +294,8 @@ class SimWorker:
         for rid in so.finished_req_ids:
             self.reqs.pop(rid, None)
             self.structured.discard(rid)
+        if self.ctx.offload is not None:
+            self.ctx.offload.engine_finished(so.finished_req_ids)
         if so.preempted_req_ids:
             for rid in so.preempted_req_ids:
                 self.reqs.pop(rid, None)

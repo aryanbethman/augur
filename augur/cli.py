@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import json
 import os
+import shlex
 import sys
 
 from augur.cost import parse_class_scales
@@ -161,6 +162,11 @@ def _parser() -> argparse.ArgumentParser:
                    help="run the engines in this many worker processes (same output as 1; needs the engines to be "
                         "independent: no --dp, prefill/decode engines, --contention on or replay)")
     p.add_argument("--engines", type=int, default=1, help="colocated engines (ignored with --prefill-engines)")
+    p.add_argument("--engine-group", action="append", default=None, metavar='"COUNT [FLAG ...]"',
+                   help="COUNT engines with their own flags on top of the run's, e.g. --engine-group '4 --hardware H100' "
+                        "--engine-group '8 --hardware RTX4060Ti --max-num-seqs 64'. Repeat for a mixed cluster; the counts "
+                        "replace --engines, or with prefill/decode fill the prefill engines first, then the decode ones. "
+                        "A group on another --hardware does not take over the run's memory and profile flags")
     p.add_argument("--prefill-engines", type=int, default=0, help="PD: prefill engines (NIXL kv_producer)")
     p.add_argument("--decode-engines", type=int, default=0, help="PD: decode engines (NIXL kv_consumer)")
     p.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=True,
@@ -410,6 +416,19 @@ def _parser() -> argparse.ArgumentParser:
                         "tier, then loaded to the GPU. Capacity in GiB, bandwidth in GB/s each way, latency per "
                         "transfer. 'cxl:64' alone takes 60 GB/s and 250 ns from LLMServingSim's cxl_mem. "
                         "Repeat for more tiers (in order); needs --kv-offload-gib")
+    p.add_argument("--lmcache-gib", type=float, default=None,
+                   help="run LMCache's own vLLM connector and cache manager (pip install 'augur[lmcache]') with a CPU cache "
+                        "of this many GiB per LMCache server, as `lmcache server --l1-size-gb`. KV moves at "
+                        "--kv-offload-gbps / --kv-offload-latency-ns. Instead of --kv-offload-gib")
+    p.add_argument("--lmcache-chunk-size", type=int, default=256, help="tokens per LMCache chunk (its --chunk-size)")
+    p.add_argument("--lmcache-eviction", choices=["LRU", "ARC"], default="LRU", help="its --eviction-policy")
+    p.add_argument("--lmcache-engines-per-server", type=int, default=1, metavar="N",
+                   help="N engines in a row (one host's) share an LMCache server, so one can load what another stored")
+    p.add_argument("--lmcache-rpc-us", type=float, default=200.0,
+                   help="one request to the LMCache server and its answer; a lookup takes two (default: the mean of 2,000 "
+                        "calls to a real, idle LMCache 0.5.9 server over gRPC on an i7-12700)")
+    p.add_argument("--lmcache-extra-config", type=json.loads, default=None, metavar="JSON",
+                   help='more kv_connector_extra_config entries, e.g. \'{"lmcache.mp.save_decode_cache": true}\'')
     p.add_argument("--max-concurrency", type=int, default=None,
                    help="the client has at most this many calls sent and unanswered; the others wait for a slot, first "
                         "come first served, and their times count from when they are sent (as in vllm bench serve)")
@@ -502,31 +521,223 @@ def _kv_reserve_bytes(a, mdir, profile) -> int:
     return reserve
 
 
-def _build_engines(a, spec, cost, replay_costs, topology, ids=None) -> list:
+class _Refused(Exception):
+    """A configuration augur cannot run; the message is the reason. main prints it and exits with code 2."""
+
+
+@dataclasses.dataclass
+class _Setup:
+    """What engines of one kind are built from: all of them, or one --engine-group."""
+
+    a: argparse.Namespace  # the run's flags, with the group's own on top
+    spec: object
+    cost: object
+    replay_costs: list | None = None
+    replay_logs: list | None = None
+    flags: str = ""  # the group's own flags, as given
+
+
+def _cost_model(a, mdir, profile, cpu_flags):
+    """The step pricer --cost names. Raises _Refused. Called by: _setup."""
+    from augur.cost import FixedCost
+    if a.cost == "fixed":
+        step_ms = 25.0 if a.fixed_step_ms is None else a.fixed_step_ms
+        return FixedCost(base_ns=int(step_ms * 1e6), per_token_ns=int((a.fixed_per_token_us or 0.0) * 1e3))
+    elif a.cost == "tables":
+        from augur.cost.tables import TableCost
+        if (a.dp != 1 or a.enable_expert_parallel) and not (a.dp > 1 and a.enable_expert_parallel and a.tp == 1
+                                                            and _has_dp_tables(profile, a.dp)):
+            raise _Refused(f"--cost tables prices DP only with expert parallelism over TP1 ranks and a profile with "
+                  f"DP{a.dp} round tables ({profile} has none; use --cost llmservingsim)")
+        try:
+            kw = _tp_params(a, *cpu_flags) if a.tp > 1 or a.dp > 1 else dict(cpu_mem_bw=a.cpu_mem_bw,
+                                                                               cpu_mem_latency_ns=a.cpu_mem_latency_ns)
+            cost = TableCost(profile, **kw, shared_kv=not a.no_shared_kv)
+            if cost.tp != a.tp:
+                raise ValueError(f"profile {profile} is tp={cost.tp}, --tp is {a.tp}")
+            return cost
+        except (NotImplementedError, ValueError) as e:
+            hint = "" if "--cost llmservingsim" in str(e) else " (use --cost llmservingsim)"
+            raise _Refused(f"{e}{hint}")
+    elif a.cost == "roofline":
+        from augur.cost.roofline import DEFAULT_PARAMS, RooflineCost, RooflineParams
+        if a.dp != 1 or a.enable_expert_parallel:
+            raise _Refused("--cost roofline prices one engine per replica: no --dp or expert parallelism")
+        try:
+            params = DEFAULT_PARAMS
+            if a.roofline_params:
+                with open(a.roofline_params, encoding="utf-8") as f:
+                    params = RooflineParams.from_json(json.load(f))
+            kw = _tp_params(a, *cpu_flags) if a.tp > 1 else dict(cpu_mem_bw=a.cpu_mem_bw, npu_mem_bw=a.npu_mem_bw,
+                                                                  cpu_mem_latency_ns=a.cpu_mem_latency_ns)
+            return RooflineCost(os.path.join(mdir, "config.json"), a.hardware, a.tp, params, a.peak_tflops, **kw)
+        except (NotImplementedError, ValueError, OSError) as e:
+            raise _Refused(f"{e}")
+    else:
+        from augur.cost.llmservingsim import LLMServingSimCost
+        return LLMServingSimCost(fork_root=a.fork, hardware=a.hardware, model=a.model, tp=a.tp,
+                                 max_num_batched_tokens=a.max_num_batched_tokens or 2048,
+                                 cpu_mem_bw_gbps=a.cpu_mem_bw, cpu_mem_latency_ns=a.cpu_mem_latency_ns,
+                                 cluster_config=a.lss_cluster_config, dp=a.dp, profile_variant=a.profile_variant,
+                                 ep=a.dp * a.tp if a.enable_expert_parallel else 1)
+
+
+def _setup(a, cpu_flags, flags: str = "") -> _Setup:
+    """The engine configuration and pricer that flags ``a`` ask for. Raises _Refused. Called by: main."""
+    from augur.sim.engine import EngineSpec
+    from augur.sim.models import estimate_weight_bytes, model_dir
+
+    cache_root = os.path.expanduser("~/.cache/augur/models")
+    try:
+        profile = _pick_cost(a, cpu_flags)
+        mdir = model_dir(a.fork, a.model, cache_root, a.model_config, profile)
+    except FileNotFoundError as e:
+        raise _Refused(f"{e}")
+    try:
+        a.kv_offload_tiers = _offload_tiers(a)
+    except ValueError as e:
+        raise _Refused(f"{e}")
+    if a.hbm_gb is None:
+        if a.hardware not in GPU_FACTS:
+            raise _Refused(f"no GPU memory size known for --hardware {a.hardware} (known: {', '.join(GPU_FACTS)}): "
+                  "give --hbm-gb")
+        a.hbm_gb = GPU_FACTS[a.hardware].mem_gib
+    try:
+        scheduler_cls = _scheduler_cls(a)
+    except ValueError as e:
+        raise _Refused(f"{e}")
+    if a.kv_cache_dtype != "auto":
+        print(f"augur: --kv-cache-dtype {a.kv_cache_dtype}: the KV cache takes fp8 bytes, but attention is priced as "
+              "bf16 (the profiles were measured with a bf16 cache)", file=sys.stderr)
+    if a.kv_cache_gb is not None:
+        kv_bytes = int(a.kv_cache_gb * 2**30)
+    else:
+        ep = a.dp * a.tp if a.enable_expert_parallel else 1
+        weights = estimate_weight_bytes(os.path.join(mdir, "config.json"), tp=a.tp, ep=ep)
+        if a.num_speculative_tokens and a.speculative_method != "ngram":
+            from augur.sim.draft import draft_weight_bytes
+            weights += draft_weight_bytes(os.path.join(mdir, "config.json"), a.speculative_method, tp=a.tp)
+        reserve = _kv_reserve_bytes(a, mdir, profile)
+        kv_bytes = int(a.hbm_gb * 2**30 * a.mem_util) - weights - reserve
+        if kv_bytes <= 0:
+            raise _Refused(f"model weights ({weights / 2**30:.1f} GiB/GPU) and vLLM's reserve ({reserve / 2**30:.2f} GiB) "
+                  f"do not fit in {a.hbm_gb} GiB x {a.mem_util}")
+
+    replay_costs = replay_logs = None
+    if a.replay_durations:
+        from augur.verify.replay import ReplayCost, resolve_logs
+        try:
+            replay_logs = resolve_logs(a.replay_durations, a.num_engines)
+        except ValueError as e:
+            raise _Refused(f"{e}")
+        replay_costs = ReplayCost.from_logs(replay_logs)
+        cost = replay_costs[0]
+    else:
+        cost = _cost_model(a, mdir, profile, cpu_flags)
+
+    speculative = None
+    if a.num_speculative_tokens:
+        from augur.sim.draft import speculative_config
+        try:
+            speculative = speculative_config(a.speculative_method, a.num_speculative_tokens, mdir, cache_root)
+        except ValueError as e:
+            raise _Refused(f"{e}")
+        if a.dp > 1:
+            raise _Refused("speculative decoding is not priced with --dp yet")
+    lmcache = None
+    if a.lmcache_gib is not None:
+        try:
+            from augur.sim.lmcache import LMCacheSpec, connector_config
+            lmcache = LMCacheSpec(size_bytes=int(a.lmcache_gib * 2**30), chunk_size=a.lmcache_chunk_size,
+                                  eviction=a.lmcache_eviction, rpc_ns=int(a.lmcache_rpc_us * 1e3),
+                                  extra=tuple((a.lmcache_extra_config or {}).items()))
+            connector_config(lmcache)
+        except (ImportError, ValueError) as e:
+            raise _Refused(f"{e}")
+    spec = EngineSpec(model_dir=mdir, model_name=a.model, kv_cache_bytes=kv_bytes,
+                      max_model_len=a.max_model_len, max_num_batched_tokens=a.max_num_batched_tokens,
+                      max_num_seqs=a.max_num_seqs, block_size=a.block_size,
+                      enable_prefix_caching=not a.no_prefix_caching,
+                      enable_chunked_prefill=not a.no_chunked_prefill, tensor_parallel_size=a.tp,
+                      enforce_eager=a.enforce_eager,
+                      async_scheduling=a.async_scheduling,
+                      speculative=speculative,
+                      spec_accept_rate=a.spec_accept_rate, spec_rate_only=a.spec_rate_only,
+                      scheduler_cls=scheduler_cls, scheduling_policy=a.scheduling_policy,
+                      kv_cache_dtype=a.kv_cache_dtype, num_gpu_blocks=a.num_gpu_blocks,
+                      kv_offload_gib=a.kv_offload_gib,
+                      kv_offload_link=_offload_link(a, *cpu_flags) if a.kv_offload_gib or a.lmcache_gib else None,
+                      lmcache=lmcache,
+                      kv_offload_extra=a.kv_offload_extra_config,
+                      kv_offload_tiers=a.kv_offload_tiers, hbm_gb=a.hbm_gb, hardware=a.hardware,
+                      structured_tokenizer=(a.tokenizer or a.model) if a.structured_outputs else None,
+                      kv_events=a.router == "kv-aware",
+                      step_log_tag=bool(a.step_log_vllm) and a.num_engines > 1)
+    return _Setup(a, spec, cost, replay_costs, replay_logs, flags)
+
+
+# Flags an --engine-group may set for its engines. The rest hold for the whole run.
+GROUP_FLAGS = ("--hardware", "--tp", "--profile", "--profile-variant", "--cost", "--hbm-gb", "--mem-util", "--kv-cache-gb",
+               "--kv-reserve-gib", "--num-gpu-blocks", "--max-num-seqs", "--max-num-batched-tokens", "--enforce-eager",
+               "--tp-link-bw", "--tp-link-latency-ns", "--npu-mem-bw", "--lss-cluster-config", "--fixed-step-ms",
+               "--fixed-per-token-us", "--step-time-scale", "--step-class-scales", "--peak-tflops", "--kv-offload-gib",
+               "--kv-offload-gbps", "--kv-offload-latency-ns")
+# Of the run's flags, the ones that describe its GPU: a group on another GPU does not take them over.
+GPU_BOUND = ("profile", "profile_variant", "hbm_gb", "kv_cache_gb", "kv_reserve_gib", "num_gpu_blocks", "npu_mem_bw",
+             "peak_tflops", "step_class_scales", "lss_cluster_config")
+
+
+def _parse_group(a, text: str) -> tuple[int, argparse.Namespace, str]:
+    """(engines, flags, the flags as given) of one --engine-group "COUNT [FLAG ...]". Raises _Refused.
+    Called by: main."""
+    count, *flags = shlex.split(text) or [""]
+    if not count.isdigit() or int(count) < 1:
+        raise _Refused(f"--engine-group {text!r}: it starts with a number of engines, then their flags")
+    given = [f.split("=", 1)[0] for f in flags if f.startswith("--")]
+    for f in given:
+        if f not in GROUP_FLAGS:
+            raise _Refused(f"--engine-group {text!r}: {f} is not a per-engine flag (those are {', '.join(GROUP_FLAGS)})")
+    g = argparse.Namespace(**vars(a))
+    if "--hardware" in given or "--tp" in given:
+        for k in GPU_BOUND:
+            setattr(g, k, None if "--hardware" in given or k in ("profile", "lss_cluster_config") else getattr(g, k))
+    _parser().parse_args(["--model", a.model, "--workload", a.workload, *flags], namespace=g)
+    return int(count), g, " ".join(flags)
+
+
+def _build_engines(setups, of, a, topology, ids=None) -> list:
     """The run's engines: DP ranks, prefill + decode engines, or colocated ones, with augur's per-step terms.
-    ids picks which colocated engines to build (--workers: each worker builds its own). Called by: main."""
+    Engine i is built from setups[of[i]]. ids picks which engines to build (--workers: each worker builds its own).
+    Called by: main."""
     from augur.sim.engine import SimEngine
     net_of = (lambda i: topology.net(i)) if a.contention == "on" else (lambda i: None)
-    if a.dp > 1:
-        engines = [SimEngine(i, dataclasses.replace(spec, data_parallel_size=a.dp, data_parallel_rank=i,
-                                                    enable_expert_parallel=a.enable_expert_parallel),
-                             replay_costs[i] if replay_costs else cost, net_of(i))
-                   for i in range(a.dp)]
-    elif a.prefill_engines:
-        roles = ["kv_producer"] * a.prefill_engines + ["kv_consumer"] * a.decode_engines
-        engines = [SimEngine(i, dataclasses.replace(spec, kv_role=r), replay_costs[i] if replay_costs else cost, net_of(i))
-                   for i, r in enumerate(roles)]
-    else:
-        engines = [SimEngine(i, spec, replay_costs[i] if replay_costs else cost, net_of(i)) for i in (range(a.engines) if ids is None else ids)]
+    engines = []
+    servers: dict = {}  # host -> its LMCache server
+    if a.lmcache_gib is not None:
+        from augur.sim.lmcache import LMCacheServer
+    for i in range(a.num_engines) if ids is None else ids:
+        st = setups[of[i]]
+        spec = st.spec
+        if a.dp > 1:
+            spec = dataclasses.replace(spec, data_parallel_size=a.dp, data_parallel_rank=i,
+                                       enable_expert_parallel=a.enable_expert_parallel)
+        elif a.prefill_engines:
+            spec = dataclasses.replace(spec, kv_role="kv_producer" if i < a.prefill_engines else "kv_consumer")
+        server = None
+        if a.lmcache_gib is not None:
+            host = i // a.lmcache_engines_per_server
+            server = servers[host] if host in servers else servers.setdefault(host, LMCacheServer(st.spec.lmcache))
+        engines.append(SimEngine(i, spec, st.replay_costs[i] if st.replay_costs else st.cost, net_of(i), server))
     if not a.replay_durations:  # a logged step's duration already holds its CPU time
-        class_scales = parse_class_scales(a.step_class_scales)
+        class_scales = [parse_class_scales(st.a.step_class_scales) for st in setups]
         for e in engines:
+            g = of[e.engine_id]
             e.ctx.cpu_fixed_ns = int(a.step_cpu_us * 1e3)
             e.ctx.cpu_per_request_ns = int(a.step_cpu_per_request_us * 1e3)
             e.ctx.spec_ns_per_request = int(a.spec_us_per_request * 1e3)
             e.ctx.grammar_step_ns = int(a.grammar_step_us * 1e3)
-            e.ctx.step_time_scale = a.step_time_scale
-            e.ctx.class_scales = class_scales
+            e.ctx.step_time_scale = setups[g].a.step_time_scale
+            e.ctx.class_scales = class_scales[g]
     for e in engines:  # a replay takes when a grammar was ready from the log (SimEngine.grammar_ready_ns)
         e.ctx.grammar_compile_ns = int(a.grammar_compile_ms * 1e6)
         e.ctx.grammar_hit_ns = int(a.grammar_cache_hit_ms * 1e6)
@@ -537,13 +748,52 @@ def _build_engines(a, spec, cost, replay_costs, topology, ids=None) -> list:
     return engines
 
 
-def _summary(a, rec, coord, engines, cost, topology, kv_bytes) -> dict:
+def _hbm_bandwidth(a) -> float | None:
+    """GPU memory bandwidth (GB/s) for --contention's step interference; None (with a note) when it is not known.
+    Raises _Refused when a flag asked for the interference. Called by: main."""
+    hbm_bw = a.hbm_bw_gbps or a.npu_mem_bw
+    if hbm_bw is None:
+        try:
+            from augur.cost.convert import _npu_mem_bw_default
+            hbm_bw = _npu_mem_bw_default(a.fork, a.hardware)
+        except Exception:  # no fork on this machine
+            hbm_bw = None
+    if hbm_bw is None:
+        hbm_bw = gpu_mem_bw_gbps(a.hardware)
+    if not hbm_bw:
+        if a.hbm_interference is not None or a.hbm_interference_prefill is not None:
+            raise _Refused("--hbm-interference needs the GPU memory bandwidth: give --hbm-bw-gbps")
+        print("augur: no GPU memory bandwidth known for --hardware %s: steps are not slowed by PCIe traffic "
+              "(give --hbm-bw-gbps to model it)" % a.hardware, file=sys.stderr)
+    return hbm_bw
+
+
+def _group_summary(setups, of, rec, engines) -> list:
+    """Per --engine-group: its engines and how the calls they served did. Called by: _summary."""
+    out = []
+    for g, st in enumerate(setups):
+        ids = [i for i, k in enumerate(of) if k == g]
+        part = type(rec)()
+        mine = set(ids)
+        part.done.extend(r for r in rec.done if r.instance_id in mine)
+        s = part.summary()
+        row = {"flags": st.flags, "engines": len(ids), "hardware": st.a.hardware, "tp": st.a.tp,
+               "num_gpu_blocks": engines[ids[0]].vllm_config.cache_config.num_gpu_blocks,
+               "steps": sum(engines[i].steps for i in ids), "calls": s["calls"]}
+        row.update({k: s[k] for k in ("ttft_ms", "tpot_ms", "output_tok_per_s", "prefix_hit_rate") if k in s})
+        out.append(row)
+    return out
+
+
+def _summary(a, rec, coord, engines, setups, of, topology) -> dict:
     """The JSON summary main prints after a run. Called by: main."""
     summary = rec.summary()
     steps = sum(e.steps for e in engines)
     cpu = sum(e.sched_cpu_s for e in engines)
-    if hasattr(cost, "oracle") and cost.oracle is not None:
-        summary["astra_runs"] = cost.oracle.runs
+    costs = [st.cost for st in setups]
+    oracles = [c.oracle for c in costs if getattr(c, "oracle", None) is not None]
+    if oracles:
+        summary["astra_runs"] = sum(o.runs for o in oracles)
     if coord.dp_group:
         summary["dp_rounds"] = coord.dp_rounds
         summary["dp_dummy_forwards"] = coord.dp_dummy_forwards
@@ -559,16 +809,26 @@ def _summary(a, rec, coord, engines, cost, topology, kv_bytes) -> dict:
                     "p50_ms": round(ns[len(ns) // 2] / 1e6, 3), "p99_ms": round(ns[min(len(ns) - 1, int(0.99 * len(ns)))] / 1e6, 3)}
         summary["offload_transfers"] = {kind: dist([ns for is_load, ns in jobs if is_load == (kind == "load")])
                                         for kind in ("store", "load") if any(is_load == (kind == "load") for is_load, _ in jobs)}
+    servers = list({id(e.lmcache_server): e.lmcache_server for e in engines
+                    if getattr(e, "lmcache_server", None) is not None}.values())
+    if servers:
+        summary["lmcache"] = {"servers": len(servers), "stored_tokens": sum(s.stored_tokens for s in servers),
+                              "loaded_tokens": sum(s.loaded_tokens for s in servers),
+                              "dropped_tokens": sum(s.dropped_tokens for s in servers),  # the CPU cache was full
+                              "eviction_passes": sum(s.evictions for s in servers)}
     if a.contention == "on":
         summary["fabric"] = {"hosts": len({n for n in topology.gpu_of.values()}) and
                              max(topology.gpu_of.values()) // topology.gpus_per_host + 1,
                              "rate_recomputations": topology.fabric.recomputes}
-    if hasattr(cost, "steps_beyond_profile"):
-        summary["steps_beyond_profile"] = cost.steps_beyond_profile
+    beyond = [c.steps_beyond_profile for c in costs if hasattr(c, "steps_beyond_profile")]
+    if beyond:
+        summary["steps_beyond_profile"] = sum(beyond)
     summary.update({"engines": len(engines), "steps": steps, "wall_s": round(coord.wall_s, 2),
                     "vllm_step_cpu_ms_per_step": round(1e3 * cpu / max(steps, 1), 3),
-                    "kv_cache_gib_per_engine": round(kv_bytes / 2**30, 2),
+                    "kv_cache_gib_per_engine": round(setups[0].spec.kv_cache_bytes / 2**30, 2),
                     "num_gpu_blocks": engines[0].vllm_config.cache_config.num_gpu_blocks})
+    if len(setups) > 1:  # the two above are the first group's
+        summary["engine_groups"] = _group_summary(setups, of, rec, engines)
     return summary
 
 
@@ -605,6 +865,18 @@ def main(argv: list[str] | None = None) -> int:
             if used:
                 print(f"augur: --structured-outputs does not support {flag} yet", file=sys.stderr)
                 return 2
+    if a.lmcache_gib is not None:
+        for flag, used in (("--kv-offload-gib", bool(a.kv_offload_gib)), ("--dp", a.dp > 1),
+                           ("prefill/decode engines", bool(a.prefill_engines)), ("--contention on", a.contention == "on"),
+                           ("--router kv-aware", a.router == "kv-aware"), ("--replay-durations", bool(a.replay_durations)),
+                           ("an LMCache server shared between --workers", a.workers > 1 and a.lmcache_engines_per_server > 1)):
+            if used:
+                print(f"augur: --lmcache-gib does not support {flag} yet", file=sys.stderr)
+                return 2
+        if a.lmcache_gib <= 0 or a.lmcache_engines_per_server < 1 or a.lmcache_chunk_size % a.block_size:
+            print("augur: --lmcache-gib and --lmcache-engines-per-server must be positive, --lmcache-chunk-size a multiple "
+                  f"of --block-size ({a.block_size})", file=sys.stderr)
+            return 2
     if a.max_concurrency is not None and a.max_concurrency <= 0:
         print("augur: --max-concurrency must be positive", file=sys.stderr)
         return 2
@@ -620,144 +892,43 @@ def main(argv: list[str] | None = None) -> int:
         if why := unsupported(a):
             print(f"augur: {why}", file=sys.stderr)
             return 2
-    num_engines = a.dp if a.dp > 1 else (a.prefill_engines + a.decode_engines or a.engines)
-    a.num_engines = num_engines
     try:
-        a.kv_offload_tiers = _offload_tiers(a)
-    except ValueError as e:
+        groups = [_parse_group(a, t) for t in a.engine_group or ()]
+        if groups:
+            n = sum(count for count, _, _ in groups)
+            if a.dp > 1 or a.replay_durations or a.replay_arrivals or a.lss_loop_compat:
+                raise _Refused("--engine-group does not go with --dp, a replay or --lss-loop-compat")
+            if a.prefill_engines and n != a.prefill_engines + a.decode_engines:
+                raise _Refused(f"the --engine-group counts add up to {n}, not to the {a.prefill_engines} prefill and "
+                               f"{a.decode_engines} decode engines (groups fill the prefill engines first)")
+            if a.prefill_engines and len({g.tp for _, g, _ in groups}) > 1:
+                raise _Refused("prefill and decode engines of different --tp are not modelled")
+            a.engines = n
+    except _Refused as e:
         print(f"augur: {e}", file=sys.stderr)
         return 2
+    num_engines = a.dp if a.dp > 1 else (a.prefill_engines + a.decode_engines or a.engines)
+    a.num_engines = num_engines
     if a.quiet:
         os.environ.setdefault("VLLM_LOGGING_LEVEL", "WARNING")
     from augur.trace.metrics import ensure_parent_dir
     for path in (a.output, a.step_log, a.step_log_vllm):
         ensure_parent_dir(path)  # before the run: results are written at its end
-    from augur.cost import FixedCost
     from augur.sim.coordinator import Coordinator
-    from augur.sim.engine import EngineSpec
-    from augur.sim.models import estimate_weight_bytes, model_dir
     from augur.trace.workload import Workload
 
-    cache_root = os.path.expanduser("~/.cache/augur/models")
     try:
-        profile = _pick_cost(a, cpu_flags)
-        mdir = model_dir(a.fork, a.model, cache_root, a.model_config, profile)
-    except FileNotFoundError as e:
+        if groups:
+            for _, g, _ in groups:
+                g.num_engines = num_engines
+            setups = [_setup(g, cpu_flags, flags) for _, g, flags in groups]
+            of = [k for k, (count, _, _) in enumerate(groups) for _ in range(count)]
+        else:
+            setups, of = [_setup(a, cpu_flags)], [0] * num_engines
+    except _Refused as e:
         print(f"augur: {e}", file=sys.stderr)
         return 2
-    if a.hbm_gb is None:
-        if a.hardware not in GPU_FACTS:
-            print(f"augur: no GPU memory size known for --hardware {a.hardware} (known: {', '.join(GPU_FACTS)}): "
-                  "give --hbm-gb", file=sys.stderr)
-            return 2
-        a.hbm_gb = GPU_FACTS[a.hardware].mem_gib
-    try:
-        scheduler_cls = _scheduler_cls(a)
-    except ValueError as e:
-        print(f"augur: {e}", file=sys.stderr)
-        return 2
-    if a.kv_cache_dtype != "auto":
-        print(f"augur: --kv-cache-dtype {a.kv_cache_dtype}: the KV cache takes fp8 bytes, but attention is priced as "
-              "bf16 (the profiles were measured with a bf16 cache)", file=sys.stderr)
-    if a.kv_cache_gb is not None:
-        kv_bytes = int(a.kv_cache_gb * 2**30)
-    else:
-        ep = a.dp * a.tp if a.enable_expert_parallel else 1
-        weights = estimate_weight_bytes(os.path.join(mdir, "config.json"), tp=a.tp, ep=ep)
-        if a.num_speculative_tokens and a.speculative_method != "ngram":
-            from augur.sim.draft import draft_weight_bytes
-            weights += draft_weight_bytes(os.path.join(mdir, "config.json"), a.speculative_method, tp=a.tp)
-        reserve = _kv_reserve_bytes(a, mdir, profile)
-        kv_bytes = int(a.hbm_gb * 2**30 * a.mem_util) - weights - reserve
-        if kv_bytes <= 0:
-            print(f"augur: model weights ({weights / 2**30:.1f} GiB/GPU) and vLLM's reserve ({reserve / 2**30:.2f} GiB) "
-                  f"do not fit in {a.hbm_gb} GiB x {a.mem_util}", file=sys.stderr)
-            return 2
-
-    replay_costs = None
-    if a.replay_durations:
-        from augur.verify.replay import ReplayCost, resolve_logs
-        try:
-            replay_logs = resolve_logs(a.replay_durations, a.num_engines)
-        except ValueError as e:
-            print(f"augur: {e}", file=sys.stderr)
-            return 2
-        replay_costs = ReplayCost.from_logs(replay_logs)
-        cost = replay_costs[0]
-    elif a.cost == "fixed":
-        step_ms = 25.0 if a.fixed_step_ms is None else a.fixed_step_ms
-        cost = FixedCost(base_ns=int(step_ms * 1e6), per_token_ns=int((a.fixed_per_token_us or 0.0) * 1e3))
-    elif a.cost == "tables":
-        from augur.cost.tables import TableCost
-        if (a.dp != 1 or a.enable_expert_parallel) and not (a.dp > 1 and a.enable_expert_parallel and a.tp == 1
-                                                            and _has_dp_tables(profile, a.dp)):
-            print(f"augur: --cost tables prices DP only with expert parallelism over TP1 ranks and a profile with "
-                  f"DP{a.dp} round tables ({profile} has none; use --cost llmservingsim)", file=sys.stderr)
-            return 2
-        try:
-            kw = _tp_params(a, *cpu_flags) if a.tp > 1 or a.dp > 1 else dict(cpu_mem_bw=a.cpu_mem_bw,
-                                                                               cpu_mem_latency_ns=a.cpu_mem_latency_ns)
-            cost = TableCost(profile, **kw, shared_kv=not a.no_shared_kv)
-            if cost.tp != a.tp:
-                raise ValueError(f"profile {profile} is tp={cost.tp}, --tp is {a.tp}")
-        except (NotImplementedError, ValueError) as e:
-            hint = "" if "--cost llmservingsim" in str(e) else " (use --cost llmservingsim)"
-            print(f"augur: {e}{hint}", file=sys.stderr)
-            return 2
-    elif a.cost == "roofline":
-        from augur.cost.roofline import DEFAULT_PARAMS, RooflineCost, RooflineParams
-        if a.dp != 1 or a.enable_expert_parallel:
-            print("augur: --cost roofline prices one engine per replica: no --dp or expert parallelism",
-                  file=sys.stderr)
-            return 2
-        try:
-            params = DEFAULT_PARAMS
-            if a.roofline_params:
-                with open(a.roofline_params, encoding="utf-8") as f:
-                    params = RooflineParams.from_json(json.load(f))
-            kw = _tp_params(a, *cpu_flags) if a.tp > 1 else dict(cpu_mem_bw=a.cpu_mem_bw, npu_mem_bw=a.npu_mem_bw,
-                                                                  cpu_mem_latency_ns=a.cpu_mem_latency_ns)
-            cost = RooflineCost(os.path.join(mdir, "config.json"), a.hardware, a.tp, params, a.peak_tflops, **kw)
-        except (NotImplementedError, ValueError, OSError) as e:
-            print(f"augur: {e}", file=sys.stderr)
-            return 2
-    else:
-        from augur.cost.llmservingsim import LLMServingSimCost
-        cost = LLMServingSimCost(fork_root=a.fork, hardware=a.hardware, model=a.model, tp=a.tp,
-                                 max_num_batched_tokens=a.max_num_batched_tokens or 2048,
-                                 cpu_mem_bw_gbps=a.cpu_mem_bw, cpu_mem_latency_ns=a.cpu_mem_latency_ns,
-                                 cluster_config=a.lss_cluster_config, dp=a.dp, profile_variant=a.profile_variant,
-                                 ep=a.dp * a.tp if a.enable_expert_parallel else 1)
-
-    speculative = None
-    if a.num_speculative_tokens:
-        from augur.sim.draft import speculative_config
-        try:
-            speculative = speculative_config(a.speculative_method, a.num_speculative_tokens, mdir, cache_root)
-        except ValueError as e:
-            print(f"augur: {e}", file=sys.stderr)
-            return 2
-        if a.dp > 1:
-            print("augur: speculative decoding is not priced with --dp yet", file=sys.stderr)
-            return 2
-    spec = EngineSpec(model_dir=mdir, model_name=a.model, kv_cache_bytes=kv_bytes,
-                      max_model_len=a.max_model_len, max_num_batched_tokens=a.max_num_batched_tokens,
-                      max_num_seqs=a.max_num_seqs, block_size=a.block_size,
-                      enable_prefix_caching=not a.no_prefix_caching,
-                      enable_chunked_prefill=not a.no_chunked_prefill, tensor_parallel_size=a.tp,
-                      enforce_eager=a.enforce_eager,
-                      async_scheduling=a.async_scheduling,
-                      speculative=speculative,
-                      spec_accept_rate=a.spec_accept_rate, spec_rate_only=a.spec_rate_only,
-                      scheduler_cls=scheduler_cls, scheduling_policy=a.scheduling_policy,
-                      kv_cache_dtype=a.kv_cache_dtype, num_gpu_blocks=a.num_gpu_blocks,
-                      kv_offload_gib=a.kv_offload_gib,
-                      kv_offload_link=_offload_link(a, *cpu_flags) if a.kv_offload_gib else None,
-                      kv_offload_extra=a.kv_offload_extra_config,
-                      kv_offload_tiers=a.kv_offload_tiers, hbm_gb=a.hbm_gb, hardware=a.hardware,
-                      structured_tokenizer=(a.tokenizer or a.model) if a.structured_outputs else None,
-                      kv_events=a.router == "kv-aware",
-                      step_log_tag=bool(a.step_log_vllm) and a.num_engines > 1)
+    spec, replay_costs, replay_logs = setups[0].spec, setups[0].replay_costs, setups[0].replay_logs
     topology = None
     if a.contention == "on":
         from augur.sim.fabric import Topology
@@ -767,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
                          root_gbps=a.pcie_root_gbps, nic_gbps=a.pd_link_bw,
                          d2h_duplex_penalty=a.d2h_duplex_penalty, host_mem_background_gbps=a.host_mem_background_gbps,
                          tiers={t.name: t.gbps for t in a.kv_offload_tiers})
-        tps = [(i, a.tp) for i in range(a.num_engines)]
+        tps = [(i, setups[g].a.tp) for i, g in enumerate(of)]
         try:
             topology = (Topology.from_file(a.fabric, tps, **topo_args) if a.fabric
                         else Topology.build(tps, **topo_args))
@@ -776,43 +947,37 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     elif a.pd_contention == "decode" and a.prefill_engines:
         from augur.sim.fabric import Topology  # each decode engine's pulls share its pd.<engine> link
-        topology = Topology.build([(i, a.tp) for i in range(a.num_engines)], nic_gbps=a.pd_link_bw,
+        topology = Topology.build([(i, setups[g].a.tp) for i, g in enumerate(of)], nic_gbps=a.pd_link_bw,
                                   pd_mode="decode-link")
     if a.workers > 1:  # the workers build the engines; main keeps stand-ins and one real engine's config
         from augur.sim.parallel import RemoteEngine
-        first = _build_engines(a, spec, cost, replay_costs, topology, ids=[0])[0]
-        engines = [RemoteEngine(i, first) for i in range(a.num_engines)]
-        build = functools.partial(_build_engines, a, spec, cost, replay_costs, topology)
+        firsts = _build_engines(setups, of, a, topology, ids=[of.index(g) for g in range(len(setups))])
+        engines = [RemoteEngine(i, firsts[g]) for i, g in enumerate(of)]
+        build = functools.partial(_build_engines, setups, of, a, topology)
     else:
-        engines = _build_engines(a, spec, cost, replay_costs, topology)
+        engines = _build_engines(setups, of, a, topology)
     k_decode = 1.1 if a.hbm_interference is None else a.hbm_interference
     k_prefill = a.hbm_interference_prefill
     if k_prefill is None:  # --hbm-interference 0 alone turns interference off for every step
         k_prefill = 0.0 if a.hbm_interference == 0 else 0.1
     if a.contention == "on" and (k_decode or k_prefill):
-        hbm_bw = a.hbm_bw_gbps or a.npu_mem_bw
-        if hbm_bw is None:
+        for g, st in enumerate(setups):
             try:
-                from augur.cost.convert import _npu_mem_bw_default
-                hbm_bw = _npu_mem_bw_default(a.fork, a.hardware)
-            except Exception:  # no fork on this machine
-                hbm_bw = None
-        if hbm_bw is None:
-            hbm_bw = gpu_mem_bw_gbps(a.hardware)
-        if not hbm_bw:
-            if a.hbm_interference is not None or a.hbm_interference_prefill is not None:
-                print("augur: --hbm-interference needs the GPU memory bandwidth: give --hbm-bw-gbps", file=sys.stderr)
+                hbm_bw = _hbm_bandwidth(st.a)
+            except _Refused as e:
+                print(f"augur: {e}", file=sys.stderr)
                 return 2
-            print("augur: no GPU memory bandwidth known for --hardware %s: steps are not slowed by PCIe traffic "
-                  "(give --hbm-bw-gbps to model it)" % a.hardware, file=sys.stderr)
-        else:
             for e in engines:
-                e.ctx.hbm_interference, e.ctx.hbm_interference_prefill = k_decode, k_prefill
-                e.ctx.hbm_bw_gbps = float(hbm_bw)
-    if hasattr(cost, "max_num_batched_tokens"):  # the fork's traces are built for the engine's real budget
-        cost.max_num_batched_tokens = engines[0].vllm_config.scheduler_config.max_num_batched_tokens
+                if hbm_bw and of[e.engine_id] == g:
+                    e.ctx.hbm_interference, e.ctx.hbm_interference_prefill = k_decode, k_prefill
+                    e.ctx.hbm_bw_gbps = float(hbm_bw)
+    for g, st in enumerate(setups):
+        if hasattr(st.cost, "max_num_batched_tokens"):  # the fork's traces are built for the engine's real budget
+            st.cost.max_num_batched_tokens = engines[of.index(g)].vllm_config.scheduler_config.max_num_batched_tokens
     from augur.sim.coordinator import PDLink
     replaying = bool(a.replay_durations or a.replay_arrivals)  # arrival times are engine-side: no client latencies
+    if a.lmcache_gib is not None and a.filler_vocab is None:
+        a.filler_vocab = 150_000  # LMCache packs a token id in 32 bits: the default filler ids do not fit
     if replaying:
         from augur.verify.replay import ReplayWorkload
         workload = ReplayWorkload(a.workload, max_entries=a.num_entries,
@@ -851,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
                         request_timeout_ns=None if a.request_timeout_s is None else int(a.request_timeout_s * 1e9))
     if a.replay_durations and not (a.prefill_engines or a.decode_engines):
         # the logged engines' request ids (see Coordinator.request_ids); every engine's log when there are several
-        coord.request_ids = {c: r for rc in (replay_costs or [cost]) for c, r in rc.rids.items()}
+        coord.request_ids = {c: r for rc in replay_costs for c, r in rc.rids.items()}
     if a.step_log_vllm:
         from augur.sim.coordinator import install_step_log_clock
         install_step_log_clock(coord)
@@ -872,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
             for e in engines:
                 for row in e.step_log:
                     w.writerow([e.engine_id, *row])
-    print(json.dumps(_summary(a, rec, coord, engines, cost, topology, kv_bytes), indent=2, default=float))
+    print(json.dumps(_summary(a, rec, coord, engines, setups, of, topology), indent=2, default=float))
     return 0
 
 

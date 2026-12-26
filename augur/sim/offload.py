@@ -83,6 +83,9 @@ class SimOffloadWorker:
     Called by: SimWorker.execute_model (pre_forward, post_forward),
     Coordinator (next_end, deliverable). Calls: OffloadLink."""
 
+    metadata_type = OffloadingConnectorMetadata
+    finished_sending: frozenset = frozenset()  # vLLM's offloading tracks its stores by job, not by request
+
     def __init__(self, link: OffloadLink, block_bytes: int, replay_done_ns: dict[int, int] | None = None, net=None,
                  replay_same_step=None):
         self.link = link
@@ -145,6 +148,9 @@ class SimOffloadWorker:
             if t.req_id is not None:
                 finished_recving.add(t.req_id)
         return finished_recving, out
+
+    def engine_finished(self, request_ids) -> None:
+        return None
 
     def commit_loads(self, forward_end_ns: int) -> None:
         """Submit the loads post_forward held back, behind a forward ending at forward_end_ns."""

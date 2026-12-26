@@ -7,6 +7,7 @@ import os
 import time
 from collections import deque
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -64,6 +65,7 @@ class EngineSpec:
     hardware: str = ""  # simulated GPU's name, which vLLM's batch defaults also look at
     step_log_tag: bool = False  # --step-log-vllm with several engines: this engine's log is <path>.e<id>.<pid>.jsonl
     structured_tokenizer: str | None = None  # a model name or directory: serve structured outputs (vLLM's xgrammar path) with its tokenizer
+    lmcache: object | None = None  # augur.sim.lmcache.LMCacheSpec: LMCache's connector and CPU cache; its link is kv_offload_link
     kv_events: bool = False  # publish vLLM's KV cache events (BlockStored / BlockRemoved) to this engine's in-process queue
 
 
@@ -133,7 +135,7 @@ def default_batch_limits(hardware: str, hbm_gb: float) -> tuple[int, int]:
 
 
 class SimEngine:
-    def __init__(self, engine_id: int, spec: EngineSpec, cost: CostModel, net=None):
+    def __init__(self, engine_id: int, spec: EngineSpec, cost: CostModel, net=None, lmcache_server=None):
         self.engine_id = engine_id
         self.spec = spec
         self.ctx = SimContext(cost=cost, hardware=SimHardware(kv_cache_bytes=spec.kv_cache_bytes))
@@ -190,8 +192,14 @@ class SimEngine:
         self.vllm_config = args.create_engine_config(usage_context=usage_context)
         from augur.verify import hooks as vllm_hooks
         vllm_hooks.NEXT_ENGINE_TAG = engine_id if spec.step_log_tag else None
-        self.core = EngineCore(self.vllm_config, executor_class=self.vllm_config.parallel_config.distributed_executor_backend,
-                               log_stats=False)
+        lmcache_client = lmcache_server.client() if lmcache_server is not None else None
+        connecting = nullcontext()
+        if lmcache_client is not None:
+            from augur.sim.lmcache import SimLMCacheWorker, clients_from
+            connecting = clients_from(lmcache_client)
+        with connecting:
+            self.core = EngineCore(self.vllm_config, executor_class=self.vllm_config.parallel_config.distributed_executor_backend,
+                                   log_stats=False)
         self.max_model_len = self.vllm_config.model_config.max_model_len
         sc = self.vllm_config.speculative_config
         if sc is not None and sc.method in ("eagle", "eagle3", "mtp") and not hasattr(cost, "durations"):
@@ -219,6 +227,11 @@ class SimEngine:
             self.ctx.offload = SimOffloadWorker(spec.kv_offload_link, self.ctx.kv_block_bytes,
                                                 replay_done_ns=getattr(cost, "kv_done", None), net=net,
                                                 replay_same_step=getattr(cost, "reported_this_step", None))
+        if lmcache_client is not None:
+            # As above: the connector's scheduler half is LMCache's, this is its worker half and the server's copies.
+            lmcache_client.bytes_per_token = self.ctx.kv_block_bytes * spec.tensor_parallel_size // spec.block_size
+            self.ctx.offload = SimLMCacheWorker(lmcache_client, spec.kv_offload_link, spec.tensor_parallel_size)
+        self.lmcache_server = lmcache_server
         self.busy = False
         self.admitting = 0  # calls routed here that are still in the API server (--frontend-latency-ms)
         self.xfer_wake_at: int | None = None  # offload: the poll already queued for a finishing transfer
@@ -256,6 +269,9 @@ class SimEngine:
     @staticmethod
     def _kv_transfer_config(engine_id: int, spec: EngineSpec, clock_key: str):
         from vllm.config import KVTransferConfig
+        if spec.lmcache is not None:
+            from augur.sim.lmcache import connector_config
+            return KVTransferConfig(**connector_config(spec.lmcache))
         offload = None
         if spec.kv_offload_tiers:
             # vLLM's OffloadingConnector with its tiering spec (augur's variant:

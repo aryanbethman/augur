@@ -219,7 +219,7 @@ class Coordinator:
         eid = router.route(call, engines, self.now)
         return next(e for e in engines if e.engine_id == eid)
 
-    def _send(self, call: Call, exact: bool = True) -> None:
+    def _client_send(self, call: Call, exact: bool = True) -> None:
         """The client sends the call, once it has a slot for it (--max-concurrency). Called by: _on_arrival."""
         if self.max_concurrency:
             if len(self._open) >= self.max_concurrency:
@@ -320,12 +320,12 @@ class Coordinator:
             self._pull_entry()
             if isinstance(p, Session):
                 self._sessions[p.session_id] = p
-                self._send(self.workload.next_call(p, self.now))
+                self._client_send(self.workload.next_call(p, self.now))
             else:
-                self._send(p)
+                self._client_send(p)
         elif ev.kind == "session_call":
             s = self._sessions[p]
-            self._send(self.workload.next_call(s, self.now), exact=False)
+            self._client_send(self.workload.next_call(s, self.now), exact=False)
         elif ev.kind == "slot":
             self._on_slot(p)
         elif ev.kind == "abort":
@@ -944,6 +944,8 @@ class Coordinator:
         before an engine step: now, and when the GPU work queued before it is done."""
         eng.ctx.now_ns = eng.ctx.tier_clock_ns = self.now
         eng.ctx.gpu_free_ns = gpu_free_ns
+        if eng.lmcache_server is not None:
+            eng.lmcache_server.advance(self.now)
         if self.fabric is not None:
             self.fabric.advance(self.now)  # flows other engines started at this instant count in this step
 

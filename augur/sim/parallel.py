@@ -78,8 +78,8 @@ def unsupported(a) -> str | None:
 
 class RemoteEngine:
     """An engine of a worker as main sees it: the id, the load the router reads, and what the run's summary and step
-    logs take from it (filled when the workers finish). ``first`` is one real engine of the run, for what is the same
-    on all of them: config, cost model, block hasher."""
+    logs take from it (filled when the workers finish). ``first`` is one real engine of its kind (of the run, or of its
+    --engine-group), for what is the same on all of them: config, cost model, block hasher."""
 
     def __init__(self, engine_id: int, first) -> None:
         self.engine_id, self.spec, self.max_model_len = engine_id, first.spec, first.max_model_len
@@ -142,8 +142,9 @@ class _Shard(Coordinator):
         if until >= INF or not (calls or finish and self._q):
             return INF
         land = {}
-        # a call can also end by its client giving up: main hears of it at the abort, with no delivery on top
-        best = min((t if finish else t - self.delivery_latency_ns for cid, t in self._abort_at.items()
+        # a call can also end by its client giving up: main hears of it at the abort, with no delivery on top. The + 1
+        # lets main and the workers run through that instant (short of it, neither would ever reach the abort).
+        best = min((t if finish else t - self.delivery_latency_ns + 1 for cid, t in self._abort_at.items()
                     if finish or cid in self.w), default=INF)
         for ev in self._q:
             if ev.kind in ("step_done", "dpa_done"):
@@ -257,10 +258,11 @@ def _serve(conn, build, ids, delivery_ns: int, kv: bool, front_ns: int) -> None:
                 log = getattr(e.core.scheduler, "_log", None)
                 if log is not None:
                     log.flush()  # a forked process does not run atexit
-            cost = engines[0].ctx.cost
+            costs = {id(e.ctx.cost): (e.engine_id, e.ctx.cost) for e in engines}  # one per --engine-group
+            beyond = [(eid, c.steps_beyond_profile) for eid, c in costs.values() if hasattr(c, "steps_beyond_profile")]
             conn.send([(e.engine_id, e.steps, e.sched_cpu_s, e.step_log,
                         e.ctx.offload.job_ns if e.ctx.offload is not None else None) for e in engines]
-                      + [getattr(cost, "steps_beyond_profile", None), (shard.dp_rounds, shard.dp_dummy_forwards)])
+                      + [beyond, (shard.dp_rounds, shard.dp_dummy_forwards)])
             return
     except BaseException as e:  # noqa: BLE001 - main re-raises it
         try:
@@ -290,6 +292,7 @@ class ParallelCoordinator(Coordinator):
         self._limit = INF  # main may apply queue events before this
         self._wb = [INF] * self.workers  # each worker's bound (``_Shard.bound``) as of its last answer
         self._fin = [INF] * self.workers  # the same for ``finish=True``, and for calls not yet sent to a worker:
+        self._kinds = list({id(e.spec): e for e in self.engines}.values())  # one engine per --engine-group
         self._unsent_fin = INF
         self._unsent_b = self._pend_b = INF  # the same for calls not yet sent to a worker, and sent in the window out
         self._wcall: dict[str, int] = {}  # call id -> w, from its release to its shipping
@@ -340,10 +343,10 @@ class ParallelCoordinator(Coordinator):
         w = self._successor_wait(call)
         if w is not None:
             delay = self.frontend_latency_ns + int(self.frontend_ns_per_token * len(call.prompt_ids))
-            b = self.now + delay + step_floor(self.engines[0], _least_toks(call)) + w
+            b = self.now + delay + min(step_floor(e, _least_toks(call)) for e in self._kinds) + w
             limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
             if limits:
-                b = min(b, self.now + min(limits) + self.frontend_latency_ns - self.delivery_latency_ns)
+                b = min(b, self.now + min(limits) + self.frontend_latency_ns - self.delivery_latency_ns + 1)
             self._wcall[call.call_id] = w
             self._unsent_b = min(self._unsent_b, b)
             self._limit = min(self._limit, b + self.delivery_latency_ns)
@@ -483,7 +486,6 @@ class ParallelCoordinator(Coordinator):
                 conn.send(("fin",))
         if collect:
             by_id = {e.engine_id: e for e in self.engines}
-            beyond = None
             for conn in self._conns:
                 *rows, extra, dp = self._recv(conn)
                 for eid, steps, cpu, log, jobs in rows:
@@ -495,17 +497,15 @@ class ParallelCoordinator(Coordinator):
                         e.ctx.offload = SimpleNamespace(job_ns=jobs)
                 if any(e.spec.data_parallel_size > 1 for e in self.engines):  # a DP group is in one worker
                     self.dp_rounds, self.dp_dummy_forwards = dp
-                if extra is not None:  # each worker counts from the value it inherited
-                    base = self._beyond0
-                    beyond = (beyond or base) + extra - base
-            if beyond is not None:
-                self.engines[0].ctx.cost.steps_beyond_profile = beyond
+                for eid, n in extra:  # each worker counts from the value it inherited
+                    cost = by_id[eid].ctx.cost
+                    cost.steps_beyond_profile += n - self._beyond0[id(cost)]
         for p in self._procs:
             p.join(5) if collect else p.terminate()
 
     def run(self):
         t0 = time.perf_counter()
-        self._beyond0 = getattr(self.engines[0].ctx.cost, "steps_beyond_profile", None) or 0
+        self._beyond0 = {id(e.ctx.cost): getattr(e.ctx.cost, "steps_beyond_profile", 0) for e in self.engines}
         self._start()
         try:
             self._pull_entry()

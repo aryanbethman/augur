@@ -97,6 +97,11 @@ CASES = {
     "timeout capped kv-aware": ("flat", FIXED + ["--router", "kv-aware", "--request-timeout-s", "1", "--max-concurrency", "9"]),
     "timeout in the front end": ("flat", FIXED + ["--router", "power-of-two", "--request-timeout-s", "0.02",
                                                    "--frontend-us-per-token", "100"]),
+    "mixed engines least-loaded sync": ("sessions", FIXED + ["--router", "least-loaded", "--no-async-scheduling",
+                                                              "--engine-group", "2 --fixed-step-ms 3 --num-gpu-blocks 900",
+                                                              "--engine-group", "3 --step-time-scale 1.5"]),
+    "mixed gpus async": ("flat", ["--router", "cache-aware", "--engine-group", "2 --hardware RTX4060Ti",
+                                  "--engine-group", "2 --hardware H100 --cost roofline --max-num-seqs 64"]),
     "sticky no delivery wait": ("sessions", FIXED + ["--router", "sticky-least-loaded", "--delivery-latency-ms", "0.5",
                                                        "--frontend-latency-ms", "0"]),
 }
