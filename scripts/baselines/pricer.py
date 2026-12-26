@@ -47,7 +47,7 @@ class Pricer:
 
     def __init__(self, hardware: str = "RTX4060Ti", model: str = "Qwen/Qwen3-1.7B", max_num_seqs: int = 128,
                  max_num_batched_tokens: int = 2048, max_model_len: int = 8192, step_cpu_us: float = 2000.0,
-                 step_cpu_per_request_us: float = 0.0, spec_us_per_request: float = 180.0,
+                 step_cpu_per_request_us: float = 0.0, spec_us_per_draft_token: float = 56.0,
                  fork: str | None = None, class_scales: dict | None = None) -> None:
         from augur.cost.profiles import default_fork
         from augur.cost.tables import bundled_profile
@@ -58,7 +58,7 @@ class Pricer:
                                                 max_num_batched_tokens, max_model_len)
         self.cpu_fixed_ns = int(step_cpu_us * 1e3)  # as augur.cli: --step-cpu-us
         self.cpu_per_request_ns = int(step_cpu_per_request_us * 1e3)
-        self.spec_ns = int(spec_us_per_request * 1e3)  # as augur: per request verified with drafts
+        self.spec_ns = int(spec_us_per_draft_token * 1e3)  # as augur: per draft token verified
         self.class_scales = class_scales or {}  # as augur --step-class-scales: GPU time of a decode, prefill or mixed step
 
     def gpu_ns(self, reqs, spec_k: int = 0) -> int:
@@ -73,7 +73,7 @@ class Pricer:
         _, desc = self.cudagraph.dispatch(num_tokens=total, uniform_decode=uniform)
         shape = StepShape(seqs=seqs, padded_tokens=desc.num_tokens)
         return adjust_gpu_ns(self.cost.step_ns(shape), shape, class_scales=self.class_scales,
-                             spec_ns_per_request=self.spec_ns)
+                             spec_ns_per_draft_token=self.spec_ns)
 
     def cpu_ns(self, n_reqs: int) -> int:
         return (self.cpu_fixed_ns + self.cpu_per_request_ns * n_reqs) if n_reqs else 0
@@ -115,14 +115,14 @@ def _add_args(p) -> None:
     p.add_argument("--max-model-len", type=int, default=8192)
     p.add_argument("--step-cpu-us", type=float, default=2000.0)
     p.add_argument("--step-cpu-per-request-us", type=float, default=0.0)
-    p.add_argument("--spec-us-per-request", type=float, default=180.0)  # augur.cli's default
+    p.add_argument("--spec-us-per-draft-token", type=float, default=56.0)  # augur.cli's default
     p.add_argument("--step-class-scales", default=None, help="augur --step-class-scales: a calibrate.py JSON or decode=1.01,...")
 
 
 def _make(a) -> Pricer:
     from augur.cost import parse_class_scales
     return Pricer(a.hardware, a.model, a.max_num_seqs, a.max_num_batched_tokens, a.max_model_len, a.step_cpu_us,
-                  a.step_cpu_per_request_us, a.spec_us_per_request, class_scales=parse_class_scales(a.step_class_scales))
+                  a.step_cpu_per_request_us, a.spec_us_per_draft_token, class_scales=parse_class_scales(a.step_class_scales))
 
 
 def serve(a) -> int:

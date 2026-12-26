@@ -41,8 +41,16 @@ def load(name):
         return json.load(f)
 
 
+def interpolated(cost, shape):
+    """Whether augur prices the step's decodes between two profiled query lengths, where the fork takes the nearer one
+    (test_a_draft_length_between_profiled_ones_... checks augur's rule)."""
+    q = max((s.num_new for s in shape.seqs if s.is_decode), default=1)
+    return any(len(by_q) > 1 and q not in by_q for by_q in cost._attn.values())
+
+
 def mismatches(cost, rows):
-    return [(r[:5], r[5], got) for r in rows if (got := cost.step_ns(shape_from_row(r))) != r[5]]
+    return [(r[:5], r[5], got) for r in rows
+            if (got := cost.step_ns(shape_from_row(r))) != r[5] and not interpolated(cost, shape_from_row(r))]
 
 
 @pytest.mark.parametrize("name", FILES)
@@ -95,7 +103,7 @@ def test_live_against_fork(name):
         except (ValueError, OutsideRegime):
             return "refused"
     bad = [(s, price(ref, s), price(cost, s)) for s in shapes]
-    bad = [b for b in bad if b[1] != b[2]]
+    bad = [b for b in bad if b[1] != b[2] and not interpolated(cost, b[0])]
     assert bad == []
 
 
@@ -303,3 +311,11 @@ def test_astra_runs_in_a_private_directory(monkeypatch):
     assert not os.path.exists(os.path.join(FORK, "serving", "tmp__mem", "remote_mem.json"))
     left = [d for d, _, files in os.walk(os.path.join(cost.oracle.workdir, "workload")) if files]
     assert all(d.endswith("event_handler") for d in left), left  # a run's round graphs are deleted after it
+
+
+def test_a_draft_length_between_profiled_ones_is_priced_on_the_line_through_them():
+    cost = TableCost(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B"))  # attention at 1, 2 and 4 tokens per decode
+    for args in ((0, 0, 32, 2000, 2000), (512, 256, 32, 2000, 5000)):
+        t1, t2, t3, t4, t6 = (cost._attention_ns("attention", *args, q) for q in (1, 2, 3, 4, 6))
+        assert t1 < t2 < t4
+        assert abs(t3 - (t2 + t4) / 2) <= 1 and abs(t6 - (2 * t4 - t2)) <= 1

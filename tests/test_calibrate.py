@@ -75,7 +75,7 @@ def test_class_scales_of_one_is_bit_identical(tmp_path, workload):
 def test_gpu_time_scales_only_its_own_class_and_adds_the_spec_term_after_scaling():
     mixed = StepShape(seqs=(SeqWork(4, 10, True), SeqWork(1, 10, True), SeqWork(64, 0, False)))
     assert adjust_gpu_ns(1000, mixed, class_scales={"decode": 3.0}) == 1000
-    assert adjust_gpu_ns(1000, mixed, scale=2.0, class_scales={"mixed": 1.5}, spec_ns_per_request=7) == 3007
+    assert adjust_gpu_ns(1000, mixed, scale=2.0, class_scales={"mixed": 1.5}, spec_ns_per_draft_token=7) == 3021  # 3 drafts
 
 
 def test_a_dummy_forward_takes_the_step_scale_but_no_class_scale():

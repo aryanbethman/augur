@@ -214,9 +214,11 @@ server:
 
 | Rate | Throughput | Mean TTFT | Median TTFT | Mean TPOT |
 | --- | --- | --- | --- | --- |
-| 2 req/s (light) | +0.1% | −1.2% | −0.9% | −1.9% |
-| 6 req/s (knee) | +0.8% | −11.2% | −28.1% | −1.4% |
-| 12 req/s (overloaded) | +2.0% | −3.4% | −2.6% | −2.1% |
+| 2 req/s (light) | +0.5% | −5.6% | −5.6% | −1.9% |
+| 6 req/s (knee) | +0.8% | −11.6% | −28.6% | −1.4% |
+| 12 req/s (overloaded) | +2.0% | −3.5% | −2.7% | −2.1% |
+
+(2026-12-26; with the 8 ms of delivery before that date, mean TTFT was −1.3 / −11.3 / −3.4%: section 8.)
 
 The same traces replayed against the real server, augur run normally (not
 replayed), mean TTFT / TPOT / latency:
@@ -247,9 +249,12 @@ send times with the engine's step log (same clock):
   prompts (fit: 3.0 ms + 3.0 us per token, 95% interval 2.6-3.5 us). With it,
   median TTFT at 4,096 tokens moves from −1.3% to +0.9%; at 256 tokens augur
   stays about 7 ms high for another reason.
-- `--delivery-latency-ms`, default 8: engine emits a token to the client
+- `--delivery-latency-ms`, default 2 (8 until 2026-12-26): engine emits a token to the client
   having it (output processing, detokenization, streaming, client parse). It
-  does not accumulate: mean client inter-token latency equals the engine's.
+  does not accumulate: mean client inter-token latency equals the engine's. It grows with the step's batch: median
+  1.0 ms with one request in the step, 1.0-1.3 with 2 to 7, 2.2 with 8 to 23, 3.5 with 24 to 47 and 6.1 from 48 (first
+  tokens 1.2, 1.9 and 4.2 ms at light load for 256, 1,024 and 4,096-token prompts, 8.1 at 6 req/s). The old default was
+  the 6 req/s value, applied at every load. A constant of 2 is right at light load, where TTFT is short enough to show it.
 
 The rest of the delay before a request is scheduled, 63 ms on average in that
 run and growing with load, is not the API server: the engine takes new
@@ -379,8 +384,9 @@ the next schedule), so the real time from send to add holds the wait for the ste
 over a step (p10 6.2, p90 22.4 ms), while delivery from the logged first token to the client is about 0 ms. augur
 simulates that wait in its engine and also adds its front end (3.4 ms + 3 us per token) and 8 ms of delivery, which
 was measured on an async run, where tokens leave the engine only after the next launch. Half a step (~7-10 ms of a
-44 ms TTFT) is counted twice. A delivery default per scheduling mode would fix it; it needs checking on every sync
-and async run first. Long-TTFT runs do not show it (it is under 1% of their TTFT). Making the bursty run replay
+44 ms TTFT) is counted twice. **Corrected 2026-12-26:** the cause is not the scheduling mode. Async runs show the same
+small constant; the 8 ms was a large batch's delivery. With 2 ms the run is +6.8% TTFT. Long-TTFT runs do not show it (it
+is under 1% of their TTFT). Making the bursty run replay
 exactly needed a fix: after a launch that stalled the real engine's loop, replay now waits for the next logged
 schedule.
 
@@ -440,6 +446,14 @@ mean. The ngram runs are the exception. Their step-time error (−4 to −7.5%)
 is the price of the verification steps. With acceptance drawn from a rate
 (the table above), decisions dominate their tails (median TTFT −24 / −22%, p99
 TPOT −16 / −14%).
+
+**A cost per draft token (2026-12-26).** vLLM computes logits for every request plus every draft token of a step
+(`total_num_logits` in its model runner), and samples them. augur charged a flat 180 us per request, fitted at k=3, so
+over the 32 ngram runs at k=1 to 5 it was up to 9% slow at k=1 and 6% fast at k=5. It is now `--spec-us-per-draft-token`,
+56 us (54-58 with any one workload left out). Attention at a draft length the profile lacks (it has 1, 2 and 4 tokens per
+decode) is on the line through the two profiled ones, not the nearest one's. Together, on the workload left out of the
+fit, the mean error of a run's step time falls to 1.10% (1.67% with the nearest table). Mean TTFT / TPOT / latency /
+throughput error over the 32 runs: 4.8 / 3.1 / 3.7 / 3.0% before, 2.6 / 1.5 / 1.8 / 1.4% after. The figures below predate this.
 
 **Token-faithful speculation.** When a call's output tokens are known (recorded
 in the trace, or `--replay-tokens` from a real run), the simulated model emits
@@ -1066,6 +1080,29 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   - Structured outputs with workers: a structured call can end at its grammar's stop token, so the workers' bound on
     the earliest finish counts one token for it, not its output_toks (a sessions test fails without this).
 
+**Current figures** (2026-12-26, `speed.py` at production load, one run each, no other jobs on the host, no GPU driver;
+vLLM 0.33). Wall s / CPU s / peak memory GB. The one-process runs had 2 cores each and ran three at a time, which costs a few
+percent (two at a time, earlier that day, 256 GPUs took 303 and 346 s); the 16-worker runs had cores 0-18 to themselves.
+
+| Workload | GPUs | Engine steps | 1 process | 16 workers |
+| --- | --- | --- | --- | --- |
+| ShareGPT | 16 | 25,030 | 24 / 29 / 1.3 | |
+| | 64 | 100,879 | 78 / 83 / 1.6 | |
+| | 256 | 405,700 | 320 / 324 / 2.3 | 38 / 422 / 2.7 |
+| | 1,024 | 1,615,186 | 1,393 / 1,394 / 5.7 | 138 / 1,772 / 6.6 |
+| SWE-bench | 16 | 100,657 | 27 / 31 / 1.4 | |
+| | 64 | 415,208 | 87 / 92 / 1.5 | |
+| | 256 | 1,679,319 | 368 / 372 / 1.9 | 92 / 842 / 2.8 |
+| | 1,024 | 6,731,135 | 1,739 / 1,743 / 3.7 | 287 / 2,936 / 4.6 |
+
+Shorter delivery makes workers meet more often where sessions wait on completions: SWE-bench with 16 workers took 80 and
+248 s with the old 8 ms. ShareGPT did not change. With 6 to 8 workers the versions before and after December's features gave the
+same request CSV, byte for byte, at 256 and 1,024 GPUs on both workloads.
+
+**Disk:** the environment is 9.4 GB (vLLM, torch and the CUDA libraries), augur itself 27 MB. The request CSV takes about
+6.8 KB per call on ShareGPT and 1.7 on SWE-bench (174 and 82 MB at 256 GPUs, 695 and 327 at 1,024); `--step-log-vllm`
+5 MB for a 300-request run. A run writes no other large file.
+
 **CPU per step** (2026-11-26, 256 GPUs, production load, cores 2-3, after start-up; output byte-identical):
 
 | Workload | CPU before | CPU after | Steps per CPU s before | after |
@@ -1132,6 +1169,38 @@ In the last one the first difference is step 4,172: 0.33 computes a 1,650-token 
 while 0.36 still finds 1,376 more in the CPU tier and waits 0.5 s for them. Which change in vLLM keeps them there was not
 traced. No real run on 0.36 has been made.
 
+**Every recorded real run on disk, on 0.33** (`scripts/check_real_runs.py`; 107 distinct runs on RTX 4060 Tis, nearly all
+Qwen3-1.7B). 105 replay exactly, 535,124 steps in all. One of the other two was logged before the step log held arrival
+times, which its earliest-deadline-first policy sorts by (3,103 of 3,717 steps); the other is a latency probe with no
+trace to run. Simulated afresh, against the client's times:
+
+| Runs | | TTFT | TPOT | Latency | Throughput |
+| --- | --- | --- | --- | --- | --- |
+| No speculation or offload | 50 | 4.0% | 2.0% | 2.7% | 1.4% |
+| Ngram speculation | 32 | 2.6% | 1.5% | 1.8% | 1.4% |
+| KV offload | 6 | 2.9% | 2.1% | 2.6% | 2.3% |
+| All | 88 | 3.4% | 1.8% | 2.4% | 1.4% |
+| All, before the two changes below | 88 | 4.4% | 2.3% | 3.0% | 2.0% |
+
+Each figure is the mean over runs of the absolute error of the run's mean. The medians over all runs are 1.9 / 1.6 / 1.7 /
+1.2%. The worst are +19.3% TTFT, +7.4% TPOT, +11.1% latency and -6.8% throughput; five runs are more than 10% off in TTFT.
+The CPU term, the front-end, delivery and speculation constants and the shared-KV curve come from this GPU, some from
+these very runs, so this is not a held-out test. Left out of the times: runs on the clock-locked GPU 1, the early ones
+whose client held requests back, and a partial run.
+
+- **The changes:** a cost per draft token and interpolated attention (section 3, Token-faithful speculation), and 2 ms of
+  delivery, not 8 (section 3, The API server and the client). At the old delivery value the runs without speculation are
+  byte-identical to before.
+- **How close a simulator can get.** 22 of these runs were made twice. The two differ by 4.6% in mean TTFT on average
+  (median 2.1, worst 24.5), 1.7% in TPOT and 1.9% in latency, so a perfect simulator would show about 3.2 / 1.2 / 1.3%.
+- **Why TTFT is worst.** In most of the runs it is tens of seconds of queueing, which multiplies a small difference in
+  step time. With the GPU 2% faster, the three async policy runs tried go from +14.7 / +6.6 / +9.4% to -3.0 / +0.3 / +2.2%.
+- **Tried and not adopted:** 13 corrections of the profile's parts (attention, matrix multiplies, the CPU term, mixed
+  steps), each fitted with one workload family left out and scored on it. All were worse than no correction averaged over
+  the families (0.98-1.20% step-time error against 0.95%).
+- **The price:** `augur bench` at 2 req/s is now -5.6% in mean TTFT, not -1.3%. The 8 ms hid a price about 5 ms too low for
+  a prefill chunk beside a few decodes, which needs a microbenchmark on a GPU. At 6 and 12 req/s it moves by 0.3 points or less.
+
 What else changed, found by running augur's test suite on the newer versions:
 - **The default KV block is 64 tokens since 0.34, not 16.** `--block-size` now defaults to the installed vLLM's own value. A
   `--num-gpu-blocks` taken from a 0.33 run needs `--block-size 16`.
@@ -1139,8 +1208,8 @@ What else changed, found by running augur's test suite on the newer versions:
   a secondary tier and recomputes the rest. Ten sessions behind a 0.05 GB/s tier: mean TTFT 492 ms on 0.33, 76 ms on
   0.36; at 100 GB/s both give 66.9 ms. The endless promote-and-evict loop augur stops after 60 s is gone with it.
 
-The suite passes on 0.33 and 0.36 (one comparison needs the fork's commit e8625e0, which is not on GitHub yet). On 0.34 and 0.35 eleven configurations were run (sync, async, preemption, prefill/decode,
-offload, tiers, speculation, kv-aware routing, MoE DP, workers, cancellation), not the suite.
+The suite passes on 0.33 and 0.36. On 0.34 and 0.35 eleven configurations were run (sync, async, preemption,
+prefill/decode, offload, tiers, speculation, kv-aware routing, MoE DP, workers, cancellation), not the suite.
 
 **Calls the client gives up** (`--request-timeout-s`, `cancel_after_ns`). vLLM's own abort runs when the disconnect
 reaches the engine: the client's time plus `--frontend-latency-ms` (an assumption; a disconnect's way through the API
@@ -1170,6 +1239,11 @@ ready for a GPU.
 was still on its way from a connector, so with prefill/decode a decode engine busy pulling looked idle. It is now vLLM's own
 count. Of eight configurations compared with the version before (sync, async with cache-aware routing, workers, offload
 with contention, speculation, roofline at TP2, MoE DP, prefill/decode) only prefill/decode changed, and only by this.
+
+**An engine could sleep through its own preemption.** When a step only preempted (KV full, one request running) and nothing
+else was queued, augur waited for the next event of any engine; with `--workers` there could be none, and the run ended with
+"calls never finished". vLLM's loop sleeps 1 ms and schedules again, and so does augur now. Found when the shorter delivery
+default made a test hit it; the bug is older.
 
 **Two replay bugs fixed.** Calls that reached the engine in the same nanosecond were replayed in the order of their
 names, not the log's (only augur's own logs have such ties). And a synchronous step was taken to last until the next step

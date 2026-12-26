@@ -72,6 +72,7 @@ class SimContext:
     deliver_recving: set = field(default_factory=set)  # reported as finished_recving next step
     deliver_sending: set = field(default_factory=set)  # reported as finished_sending next step
     last_delivered: bool = False
+    last_preempted: bool = False  # the last schedule preempted a request
     # DP ranks: the coordinator prices the whole round (all ranks together,
     # padded per vLLM's DP rule), so the executor only reports its shape.
     defer_cost: bool = False
@@ -80,10 +81,10 @@ class SimContext:
     spec_k: int = 0
     spec_accept_rate: float = 0.0
     spec_rate_only: bool = False  # ngram: use the rate even for recorded calls (else vLLM's drafter + exact check)
-    # Per request verified with drafts, beyond the profile's price: rejection sampling and draft bookkeeping (real
-    # ngram runs: ~100-200 us per request per step after attention is priced at the multi-token query length).
+    # Per draft token verified, beyond the profile's price: its logits, rejection sampling and draft bookkeeping (33 real
+    # ngram runs, depths 1 to 5: ~56 us after attention is priced at the multi-token query length).
     # Added to the step's GPU time, so async scheduling does not hide it; not used when replaying logged durations.
-    spec_ns_per_request: int = 0
+    spec_ns_per_draft_token: int = 0
     pending_drafts: object = None
     drafter: Any = None  # EAGLE / MTP: augur.sim.draft.DraftCost, the drafter's time added to each step
     # Async scheduling: every execute_model call is a launch onto the GPU
@@ -351,6 +352,7 @@ class SimWorker:
         forward_ready = self.ctx.now_ns
         if offload_meta is not None:
             forward_ready = self.ctx.offload.pre_forward(offload_meta, self.ctx.now_ns, self.ctx.gpu_free_ns)
+        self.ctx.last_preempted = bool(so.preempted_req_ids)
         self.ctx.last_delivered = bool(self.ctx.deliver_recving or self.ctx.deliver_sending)
         if self.ctx.last_delivered:
             kvo = KVConnectorOutput(finished_sending=set(self.ctx.deliver_sending) or None,
@@ -507,7 +509,7 @@ class SimWorker:
                 gpu += self.ctx.drafter.step_ns(shape, len(drafts_next))
             replayed = hasattr(self.ctx.cost, "durations")
             gpu = adjust_gpu_ns(gpu, shape, self.ctx.step_time_scale, self.ctx.class_scales,
-                                0 if replayed else self.ctx.spec_ns_per_request)
+                                0 if replayed else self.ctx.spec_ns_per_draft_token)
             if self.ctx.net is not None and not replayed:
                 gpu = round(gpu * self.ctx.interference_factor(shape))
             cpu = (self.ctx.cpu_fixed_ns + self.ctx.cpu_per_request_ns * len(seqs)) if seqs else 0

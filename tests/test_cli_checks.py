@@ -138,14 +138,14 @@ def _latency(tmp_path, workload, name, *args):
         return [int(x["latency"]) for x in csv.DictReader(f)]
 
 
-def test_spec_us_per_request_slows_only_speculative_steps(tmp_path, workload):
+def test_spec_us_per_draft_token_slows_only_speculative_steps(tmp_path, workload):
     spec = ["--num-speculative-tokens", "3"]
-    base = _latency(tmp_path, workload, "base", *spec, "--spec-us-per-request", "0")
-    slow = _latency(tmp_path, workload, "slow", *spec, "--spec-us-per-request", "2000")
+    base = _latency(tmp_path, workload, "base", *spec, "--spec-us-per-draft-token", "0")
+    slow = _latency(tmp_path, workload, "slow", *spec, "--spec-us-per-draft-token", "700")
     assert sum(slow) > 1.2 * sum(base)
     # without speculation the flag has no effect
-    assert _latency(tmp_path, workload, "p0", "--spec-us-per-request", "0") == \
-        _latency(tmp_path, workload, "p2000", "--spec-us-per-request", "2000")
+    assert _latency(tmp_path, workload, "p0", "--spec-us-per-draft-token", "0") == \
+        _latency(tmp_path, workload, "p2000", "--spec-us-per-draft-token", "2000")
 
 
 def test_default_kv_size_counts_the_weights_vllm_loads(tmp_path):

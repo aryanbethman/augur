@@ -177,12 +177,13 @@ def _parser() -> argparse.ArgumentParser:
                    help="drafter: ngram (prompt lookup, no draft cost), eagle / eagle3 (a head derived from the "
                         "target's config, priced as one target layer per pass), mtp (the target's own MTP layers; "
                         "models that define them)")
-    p.add_argument("--spec-us-per-request", type=float, default=180.0,
-                   help="speculative decoding: extra step time per request verified with drafts (rejection sampling, "
-                        "draft bookkeeping), on top of the profile; 180 us on an RTX 4060 Ti (vLLM 0.33; the two real "
-                        "ngram k=3 runs' steps fit 213 sync, 144 async; docs/accuracy.md section 3), after attention is priced at the multi-token query length (needs a profile made "
-                        "with --attention-decode-q-lens, else attention is priced as a one-token decode). Ignored "
-                        "with --replay-durations")
+    p.add_argument("--spec-us-per-draft-token", type=float, default=56.0,
+                   help="speculative decoding: extra step time per draft token verified, on top of the profile: vLLM "
+                        "computes and samples logits for each of them (rejection sampling, draft bookkeeping). 56 us "
+                        "on an RTX 4060 Ti (vLLM 0.33; 33 real ngram runs at depths 1 to 5; 54-58 us with any one "
+                        "workload left out; docs/accuracy.md section 3), after attention is priced at the multi-token "
+                        "query length (needs a profile made with --attention-decode-q-lens, else attention is priced "
+                        "as a one-token decode). Ignored with --replay-durations")
     p.add_argument("--spec-accept-rate", type=float, default=0.7,
                    help="probability each draft token is accepted. Used only for calls that have no recorded output "
                         "ids (--no-recorded-outputs, or a trace/--replay-tokens that lacks them) and for EAGLE/MTP: "
@@ -275,12 +276,13 @@ def _parser() -> argparse.ArgumentParser:
                         "--frontend-latency-ms: 3.0 us fits 256, 1,024 and 4,096-token prompts at light load "
                         "(vLLM 0.33, i7-12700; intake 3.5 / 5.9 / 14 ms, median). Ignored with --replay-durations "
                         "and --replay-arrivals")
-    p.add_argument("--delivery-latency-ms", type=float, default=8.0,
+    p.add_argument("--delivery-latency-ms", type=float, default=2.0,
                    help="the client receives each token this long after the engine emits it (output "
                         "processing, detokenization, streaming, client parse): token times, TTFT, end time "
                         "and latency grow by this, inter-token latencies do not, and a session's next call "
-                        "is released this much later. Engine behaviour is unchanged. Default measured with "
-                        "vLLM 0.33 on an i7-12700. Ignored with --replay-durations and --replay-arrivals")
+                        "is released this much later. Engine behaviour is unchanged. Measured with vLLM 0.33 on "
+                        "an i7-12700: 1 ms with one request in the step, 2 ms with 8 to 23, 6 ms from 48 (the "
+                        "default, 2, is for light load, where TTFT is short enough to show it). Ignored with --replay-durations and --replay-arrivals")
     p.add_argument("--step-cpu-us", type=float, default=1300.0,
                    help="vLLM's per-step CPU time, which GPU profiles do not hold (sync: added to the step; "
                         "async: delays the launch, hidden behind the previous batch). Default: the constant that "
@@ -734,7 +736,7 @@ def _build_engines(setups, of, a, topology, ids=None) -> list:
             g = of[e.engine_id]
             e.ctx.cpu_fixed_ns = int(a.step_cpu_us * 1e3)
             e.ctx.cpu_per_request_ns = int(a.step_cpu_per_request_us * 1e3)
-            e.ctx.spec_ns_per_request = int(a.spec_us_per_request * 1e3)
+            e.ctx.spec_ns_per_draft_token = int(a.spec_us_per_draft_token * 1e3)
             e.ctx.grammar_step_ns = int(a.grammar_step_us * 1e3)
             e.ctx.step_time_scale = setups[g].a.step_time_scale
             e.ctx.class_scales = class_scales[g]

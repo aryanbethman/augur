@@ -19,10 +19,10 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 
 Where things stand (docs/accuracy.md sections 5-7):
 - **Speed** (scale study, quiet host, 2026-11-29): with `--workers 16`, augur's wall time beats BLIS's CPU time from
-  64 GPUs up on ShareGPT (40 against 95 s at 256) and from 256 up on SWE-bench (246 against 1,354 s at 1,024, since
-  2026-11-30). BLIS still wins at 16 GPUs, where augur's ~7 s start-up dominates, and spends 1.3-7x less CPU than
+  64 GPUs up on ShareGPT (40 against 95 s at 256) and from 256 up on SWE-bench (287 against 1,354 s at 1,024, on
+  2026-12-26). BLIS still wins at 16 GPUs, where augur's ~7 s start-up dominates, and spends 1.3-7x less CPU than
   one augur process.
-- **Memory:** on SWE-bench at 1,024 GPUs augur needs 3.7 GB (one process) or 4.5 GB (16 workers), against BLIS's
+- **Memory:** on SWE-bench at 1,024 GPUs augur needs 3.7 GB (one process) or 4.6 GB (16 workers), against BLIS's
   62 GB. BLIS passes 100 GB on ShareGPT at 1,024 GPUs and on SWE-bench at 4,096. augur runs SWE-bench at 16,384 GPUs
   in 76 GB (16 workers, 1 h 55 min) and ShareGPT at 16,384 in 75.7 GB (51 min). Least-loaded routing no longer
   stops the workers at each arrival (ShareGPT 256 GPUs, 8 workers: 92 to 60 s).
@@ -59,14 +59,17 @@ Everything here is written and tested without a GPU; what is missing is the real
 5. [ ] **Real runs on vLLM 0.36:** the six replays, and async KV offload, where 0.36 decides differently from 0.33
    (docs/accuracy.md section 8). Then the CPU term and the front-end constants, which are 0.33's.
 
+6. [ ] **Two step-time gaps the logs cannot settle** (docs/accuracy.md section 8), each a short microbenchmark:
+   - a prefill chunk below 2,048 tokens beside a few decodes takes about 5 ms longer than priced (1,024 + 1 tokens: 86.4 ms
+     against 81.6; 1,024 alone: 80.6 against 80.9), which makes `augur bench` TTFT 5-6% low at light load;
+   - decodes sharing much of their KV: 3-5% too slow at 48 requests or more, too fast below 16
+     (`python -m augur.profile_shared measure`), and prefill chunks that read a shared prefix are not discounted.
+
 ## 3. Standalone and reusable
 
-6. [~] **Install and run anywhere.** Done: no GPU or driver needed, vLLM 0.33 to 0.36, `scripts/setup_fork.sh`, a Dockerfile
+7. [~] **Install and run anywhere.** Done: no GPU or driver needed, vLLM 0.33 to 0.36, `scripts/setup_fork.sh`, a Dockerfile
    and a CI workflow. The setup script was run from scratch; the Docker build and the workflow were not. Open: a LICENSE (the
    owner's choice).
-7. [ ] **Push fork commit e8625e0** (feature/vllm-sim-20261114), which the shipped 4060 Ti profile's provenance points
-   at. Needs the owner. The fork's checkout on anjuna3 borrowed its older git objects from a folder in /tmp that the
-   reboot of 2026-12-26 deleted: fetch them again first (a patch of e8625e0 is in ~/augur-dec26-backup).
 8. [ ] **An unreleased vLLM on day one:** a release candidate or an open pull request run without changes to augur.
 
 ## 4. Needs rented GPUs
@@ -94,8 +97,6 @@ No work planned; kept so the findings are not lost.
 - Not suggested by any measurement yet, and mostly logic of our own rather than vLLM's: autoscaling, engine failures,
   prefill/decode role switching. LoRA needs step times nobody has profiled.
 - Accuracy refinements:
-  - a delivery default per scheduling mode (the per-user run's TTFT is +16%, half a step counted twice);
-  - the q=4 attention table looks low (ngram error grows ~0.2 us per context token);
   - stepcheck builds its dispatcher without the speculative config (0.2%);
   - the shared-KV term on other GPUs, at query length > 1 and for prefill chunks;
   - more than one run per policy in the plugin study, a second workload, and kv-aware routing at scale;

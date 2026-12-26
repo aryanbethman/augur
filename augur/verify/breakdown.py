@@ -10,7 +10,7 @@ two runs of the same requests, so total = (1) + (2) + (3) exactly.
              every step takes its logged duration, so decisions are the real ones (checked below)
     retimed  the logged schedule (same batches, same order) priced by augur: its step prices
              (augur.verify.stepcheck) and CPU terms (--step-cpu-us, --step-cpu-per-request-us,
-             --spec-us-per-request, --step-time-scale). No decision is taken. Flat requests and a session's first call
+             --spec-us-per-draft-token, --step-time-scale). No decision is taken. Flat requests and a session's first call
              reach the engine when the log says; a session's later calls where augur's normal run puts them.
     arrivals augur's normal run (its own decisions and prices) of the trace with each flat request and each session's
              first call sent so that it reaches the engine when the log says
@@ -142,7 +142,7 @@ class Timing:
     """augur's per-run timing terms (ns), from its own options."""
     cpu_ns: int
     cpu_per_request_ns: int
-    spec_ns_per_request: int
+    spec_ns_per_draft_token: int
     step_time_scale: float
     frontend_ns: int
     frontend_ns_per_token: float
@@ -151,7 +151,7 @@ class Timing:
 
 
 def timing(a: argparse.Namespace) -> Timing:
-    return Timing(int(a.step_cpu_us * 1e3), int(a.step_cpu_per_request_us * 1e3), int(a.spec_us_per_request * 1e3),
+    return Timing(int(a.step_cpu_us * 1e3), int(a.step_cpu_per_request_us * 1e3), int(a.spec_us_per_draft_token * 1e3),
                   a.step_time_scale, int(a.frontend_latency_ms * 1e6), a.frontend_us_per_token * 1e3,
                   int(a.delivery_latency_ms * 1e6), parse_class_scales(a.step_class_scales))
 
@@ -274,7 +274,7 @@ def retime(events: list[dict], priced: list, calls: dict[str, CallInfo], t: Timi
                 late.requests += len(wait)
                 late.delay_ns += start - after
         seqs = p.shape.seqs
-        gpu = adjust_gpu_ns(p.predicted_ns, p.shape, t.step_time_scale, t.class_scales, t.spec_ns_per_request)
+        gpu = adjust_gpu_ns(p.predicted_ns, p.shape, t.step_time_scale, t.class_scales, t.spec_ns_per_draft_token)
         launch = max(start + t.cpu_ns + t.cpu_per_request_ns * len(seqs), gpu_free)
         gpu_free = launch + gpu
         ends.append(gpu_free)

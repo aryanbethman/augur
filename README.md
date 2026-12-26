@@ -134,6 +134,7 @@ when comparing with it.
 | `augur.verify.hooks.LoggingScheduler` / `LoggingAsyncScheduler` | vLLM's own schedulers, logging every step (`--scheduler-cls` on `vllm serve`, `AUGUR_STEP_LOG=<path>`) |
 | `augur.verify.client` | Replays a trace against `vllm serve` with the same token-id prompts and exact output lengths |
 | `augur ... --replay-durations <log>` + `python -m augur.verify.replay compare` | Reruns a logged run with its arrival times and step durations; scheduling decisions must match step for step |
+| `scripts/check_real_runs.py` | Does both for every recorded real run it finds: replays it, simulates it afresh and compares the times |
 | `augur.verify.stepcheck` | Prices every step of a real run and compares with its measured time |
 | `augur.verify.breakdown` | Splits augur's end-to-end error on a real run into outside the step loop, step time and scheduling decisions |
 | `augur.verify.calibrate` | Fits one step-time scale per step class on a real run, for `--step-class-scales` (what-if runs from one real run) |
@@ -194,7 +195,8 @@ installed version's defaults (KV blocks are 64 tokens since 0.34, not 16; docs/a
 That is all for the GPUs and models augur ships profiles for
 (`python -m augur.cost.profiles` lists them): `augur` and `augur bench` use
 them by default (`--cost auto`), and the profile carries the model's config.
-Their step prices are identical to the LLMServingSim fork's, to the nanosecond
+Their step prices are identical to the LLMServingSim fork's, to the nanosecond, except for
+draft lengths the profile does not hold, which augur interpolates
 (method and profile data: LLMServingSim, MIT licence, CASYS Lab at KAIST).
 `augur bench` also needs the model's tokenizer, which vLLM fetches from
 Hugging Face as usual.

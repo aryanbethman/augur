@@ -33,6 +33,8 @@ The layer order, ``L`` and the table values are read from the profile file.
   ``t_mean + alpha * (t_max - t_mean)`` where ``t_max`` is the lookup at the
   longest KV and ``alpha`` comes from a calibrated bucket table (decode count,
   prefill chunk and relative gap ``(t_max - t_mean) / t_mean``).
+* tokens per decode (1 + drafts under speculative decoding): one attention table per profiled count; between two of
+  them, and above the last two, the time is on the line through them.
 
 * shared KV (optional ``shared_kv`` entry of the profile): the attention table is measured with every decode on
   blocks of its own, so each KV byte comes from GPU memory.  Under prefix caching, requests of a batch share
@@ -458,12 +460,13 @@ class TableCost(RingTP):
     # --- attention -------------------------------------------------------
 
     def _attention_table(self, layer, q):
+        """The table of the profiled query length nearest to ``q`` (ties down)."""
         by_q = self._attn[layer]
         q = max(1, int(q))
         if q in by_q:
             return by_q[q]
         nearest = min(by_q, key=lambda k: (abs(k - q), k))
-        if (layer, q) not in self._warned:
+        if len(by_q) == 1 and (layer, q) not in self._warned:
             self._warned.add((layer, q))
             log.warning("decode_q_len=%d was not profiled for %r (have %s); using %d", q, layer, sorted(by_q), nearest)
         return by_q[nearest]
@@ -497,6 +500,18 @@ class TableCost(RingTP):
         return min(1.0, (u ** p + floor ** p) ** (1.0 / p))
 
     def _attention_ns(self, layer, pc, key, n, kv_mean, kv_max, q, shared=0):
+        """One attention call. A query length between two profiled ones, or above the last two, is on the line through
+        them; with one profiled length, that one is used."""
+        by_q = self._attn[layer]
+        if q in by_q or len(by_q) == 1:
+            return self._attention_at(layer, pc, key, n, kv_mean, kv_max, q, shared)
+        qs = sorted(by_q)
+        i = min(max(bisect.bisect_left(qs, q), 1), len(qs) - 1)
+        lo, hi = qs[i - 1], qs[i]
+        t_lo, t_hi = (self._attention_at(layer, pc, key, n, kv_mean, kv_max, k, shared) for k in (lo, hi))
+        return max(1, int(round(t_lo + (t_hi - t_lo) * (q - lo) / (hi - lo))))
+
+    def _attention_at(self, layer, pc, key, n, kv_mean, kv_max, q, shared):
         table = self._attention_table(layer, q)
         t_mean = table.lookup(pc, key, n, kv_mean)
         if n <= 1 or kv_max == kv_mean:

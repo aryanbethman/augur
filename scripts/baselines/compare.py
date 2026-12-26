@@ -11,7 +11,7 @@ E2E the last, TPOT (E2E - TTFT) / (output tokens - 1). Real and augur numbers co
 their own output. The runs with their own arrival process (augur's normal run, and BLIS, Frontier and Vidur given
 the same trace times) are compared as the real client measured the real run (client.csv, or the JSON of vllm bench
 serve): from the moment the request was sent, so a wait before the engine counts, with the front end (3.4 ms + 3 us per
-prompt token) and the delivery (8 ms) that augur's normal run uses added to a simulator's engine-side numbers. The
+prompt token) and the delivery (2 ms) that augur's normal run uses added to a simulator's engine-side numbers. The
 ``_replay`` rows are given the real run's arrival at the engine and compared with the real engine's own numbers (the
 step log's add and update). For each statistic (mean, p50, p90, p99 over the requests) the table gives the
 relative difference of a simulator's value from the reference's, in percent: ``vs real`` and ``vs

@@ -15,7 +15,7 @@ from augur.verify import breakdown as B
 from augur.verify.stepcheck import PricedStep
 
 MS = 1_000_000
-ZERO = B.Timing(cpu_ns=0, cpu_per_request_ns=0, spec_ns_per_request=0, step_time_scale=1.0, frontend_ns=0,
+ZERO = B.Timing(cpu_ns=0, cpu_per_request_ns=0, spec_ns_per_draft_token=0, step_time_scale=1.0, frontend_ns=0,
                 frontend_ns_per_token=0.0, delivery_ns=0)
 
 

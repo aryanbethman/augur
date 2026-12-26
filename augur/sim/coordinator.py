@@ -57,6 +57,7 @@ ARRIVAL, TRANSFER_DONE, STEP_DONE, CAUSED_ARRIVAL = 0, 1, 2, 3
 # An engine with unfinished requests that schedules no token for this long
 # (simulated) is stuck: a run stops rather than spinning forever.
 STALL_NS = 60 * 1_000_000_000
+EMPTY_STEP_SLEEP_NS = 1_000_000  # what vLLM's engine loop sleeps after a step that computed nothing while requests wait
 
 
 @dataclass
@@ -505,6 +506,9 @@ class Coordinator:
                     # A rank only took delivery of finished KV (an offload load): vLLM
                     # promotes that request at its next schedule, right away.
                     self._start_dp_round(retry - 1)
+                else:
+                    for e in g:
+                        self._retry_after_preemption(e)
             return
         for e in sorted(g, key=lambda e: -e.engine_id):
             if not e.busy and e.engine_id not in self._dp_pending:
@@ -658,6 +662,7 @@ class Coordinator:
                     # Nothing computed or reported, and no queued batch carries
                     # a report (vLLM's loop would spin until it is applied):
                     # wait for the next event.
+                    self._retry_after_preemption(eng)
                     return
                 progressed = False
                 continue
@@ -895,6 +900,7 @@ class Coordinator:
                 # Nothing could be scheduled (e.g. KV cache full with nothing to preempt).
                 # Apply any outputs now; the engine waits for the next event.
                 self._on_step_done(_Event(self.now, STEP_DONE, 0, "step_done", (eng, outputs)))
+                self._retry_after_preemption(eng)
                 continue
             self._log_step(eng, self.now, step_ns, eng.ctx.last_shape)
             eng.busy = True
@@ -932,6 +938,14 @@ class Coordinator:
         if at is not None and eng.wake_at != at:
             eng.wake_at = at
             self._push(at, ARRIVAL, "wake", eng)
+
+    def _retry_after_preemption(self, eng: SimEngine) -> None:
+        """The step computed nothing but preempted a request, whose blocks are free now: vLLM's loop sleeps 1 ms
+        (EngineCoreProc._process_engine_step) and schedules again. No event need follow otherwise.
+        Called by: _start_steps, _step_async, _start_dp_round."""
+        if eng.ctx.last_preempted:
+            eng.wake_at = self.now + EMPTY_STEP_SLEEP_NS
+            self._push(eng.wake_at, ARRIVAL, "wake", eng)
 
     def _check_progress(self, eng: SimEngine, executed: bool) -> None:
         """Raise if the engine has had requests but scheduled no token for
