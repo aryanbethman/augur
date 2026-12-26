@@ -277,11 +277,13 @@ class ParallelCoordinator(Coordinator):
         self.workload.defer_filler = True
         self._build = build  # ids -> the engines of that worker, built in it
         # a DP group's ranks step in lockstep rounds, so they stay together (the run has one group)
-        self.workers = 1 if self.dp_group else min(workers, len(self.engines))
+        # and engines that share a memory pool stay with it
+        together = max((t.shared_by for e in self.engines for t in e.spec.kv_offload_tiers), default=1)
+        self.workers = 1 if self.dp_group else min(workers, -(-len(self.engines) // together))
         self.needs = getattr(self.router, "needs", "engines")
         self._state = self.needs in ("engines", "load")  # the router reads the engines' state
         self._ctx = (0, 0, 0, 0)  # the instant being applied: what a pushed event is keyed by
-        self._owner = {e.engine_id: e.engine_id % self.workers for e in self.engines}
+        self._owner = {e.engine_id: e.engine_id // together % self.workers for e in self.engines}
         self._out: list[list] = [[] for _ in range(self.workers)]  # calls to ship, per worker
         self._outmin = INF
         self._next_event = [INF] * self.workers  # each worker's next queued event

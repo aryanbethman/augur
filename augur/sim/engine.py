@@ -280,7 +280,7 @@ class SimEngine:
             # no /dev/shm buffer) and augur's simulated secondary tiers.
             extra = {"cpu_bytes_to_use": int(spec.kv_offload_gib * GIB),
                      "spec_name": "SimTieringOffloadingSpec", "spec_module_path": "augur.sim.tiers",
-                     "secondary_tiers": [t.tier_config(clock_key) for t in spec.kv_offload_tiers]}
+                     "secondary_tiers": [t.tier_config(clock_key, engine_id, f"pool-{id(spec)}") for t in spec.kv_offload_tiers]}
             offload = {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
         elif spec.kv_offload_gib and spec.kv_role is not None:
             extra = {"cpu_bytes_to_use": int(spec.kv_offload_gib * GIB)}

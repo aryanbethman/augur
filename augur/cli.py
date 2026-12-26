@@ -130,12 +130,21 @@ def _offload_link(a, cpu_bw, cpu_lat):
 def _offload_tiers(a) -> tuple:
     """--kv-offload-tier values as TierSpecs, in order. Raises ValueError with
     the reason on a malformed or misplaced tier. Called by: main."""
+    shared = a.kv_tier_shared_by != 1
+    if a.kv_tier_shared_by < 1 or (a.kv_tier_pool_gbps is not None and a.kv_tier_pool_gbps <= 0):
+        raise ValueError("--kv-tier-shared-by and --kv-tier-pool-gbps must be positive")
+    if (shared and not a.kv_offload_tier) or (a.kv_tier_pool_gbps is not None and not shared):
+        raise ValueError("--kv-tier-shared-by needs --kv-offload-tier, and --kv-tier-pool-gbps needs --kv-tier-shared-by")
+    if shared and (a.contention == "on" or a.replay_durations or a.dp > 1):
+        raise ValueError("--kv-tier-shared-by does not support --contention on (give --kv-tier-pool-gbps), "
+                         "--replay-durations or --dp yet")
     if not a.kv_offload_tier:
         return ()
     if not a.kv_offload_gib:
         raise ValueError("--kv-offload-tier needs --kv-offload-gib (the CPU tier every secondary tier sits behind)")
     from augur.sim.tiers import TierSpec
-    tiers = tuple(TierSpec.parse(t) for t in a.kv_offload_tier)
+    tiers = tuple(dataclasses.replace(TierSpec.parse(t), shared_by=a.kv_tier_shared_by, pool_gbps=a.kv_tier_pool_gbps)
+                  for t in a.kv_offload_tier)
     names = [t.name for t in tiers]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -418,6 +427,12 @@ def _parser() -> argparse.ArgumentParser:
                         "tier, then loaded to the GPU. Capacity in GiB, bandwidth in GB/s each way, latency per "
                         "transfer. 'cxl:64' alone takes 60 GB/s and 250 ns from LLMServingSim's cxl_mem. "
                         "Repeat for more tiers (in order); needs --kv-offload-gib")
+    p.add_argument("--kv-tier-shared-by", type=int, default=1, metavar="N",
+                   help="N engines (0..N-1, N..2N-1, ...) share each --kv-offload-tier as one pool, as hosts on a CXL switch: "
+                        "what one stored, the others find. The tier's size is then the pool's, its bandwidth and latency "
+                        "each engine's own link")
+    p.add_argument("--kv-tier-pool-gbps", type=float, default=None, metavar="GBPS",
+                   help="what a shared pool moves each way for all its engines together (default: no limit but their links)")
     p.add_argument("--lmcache-gib", type=float, default=None,
                    help="run LMCache's own vLLM connector and cache manager (pip install 'augur[lmcache]') with a CPU cache "
                         "of this many GiB per LMCache server, as `lmcache server --l1-size-gb`. KV moves at "
