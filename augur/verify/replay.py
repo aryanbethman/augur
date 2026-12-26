@@ -134,6 +134,8 @@ class ReplayCost:
         toks = [{call_id(r): n for r, n in s["tok"].items()} for s, _ in st]
         sched_t = {e["k"]: e["t"] for e in ev if e["ev"] == "sched"}
         ran = {e["k"] for e in ev if e["ev"] == "sched" and e["tok"]}
+        if any(e["ev"] == "round" for e in ev):
+            ran = set()  # a data-parallel rank's step is priced after its worker has polled (SimWorker._offload_output)
         kv_done = {jid: _reported_at(e, sched_t, ran, is_async(ev)) - t0
                    for e in ev if e["ev"] == "upd" for jid in e.get("jobs", ())}
         kv_done_step = {jid: i for i, (_, u) in enumerate(st) for jid in u.get("jobs", ())}

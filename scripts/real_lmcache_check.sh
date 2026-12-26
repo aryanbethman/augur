@@ -16,13 +16,15 @@ W=${AUGUR_FORK:-$HOME/llmss-vllm-sim-20261114}/workloads/swe-bench-qwen3-30b-a3b
 export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 AUGUR_STEP_LOG=$out/steps PYTHONPATH=$PWD PYTHONHASHSEED=0 LMCACHE_DISABLE_BANNER=1
 if [ "$async" = 1 ]; then mode=--async-scheduling; cls=LoggingAsyncScheduler; else mode=--no-async-scheduling; cls=LoggingScheduler; fi
 
+# 0.36: LMCache maps the KV cache through a feature that would size it from measured memory; KV_GIB sets it here
+vmm=; "$P" -c 'import sys; from importlib.metadata import version as v; sys.exit(tuple(map(int, v("vllm").split(".")[:2])) < (0, 34))' && vmm=', "lmcache.mp.use_vmm_api": false' || true
 "$VENV/bin/lmcache" server --l1-size-gb "$gib" --eviction-policy LRU --chunk-size 256 --port 5555 > "$out/lmcache.log" 2>&1 & lmc=$!
 trap 'kill $lmc 2>/dev/null || true' EXIT
 "$VENV/bin/vllm" serve Qwen/Qwen3-1.7B --port 8014 --seed 0 --block-size 16 --max-num-seqs 128 --max-num-batched-tokens 2048 \
   --max-model-len 24576 --kv-cache-memory-bytes $((kv * 1073741824)) $mode --scheduler-cls augur.verify.hooks.$cls \
   --kv-transfer-config '{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both",
     "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
-    "kv_connector_extra_config": {"lmcache.mp.host": "grpc://localhost", "lmcache.mp.port": 5555}}' > "$out/server.log" 2>&1 & srv=$!
+    "kv_connector_extra_config": {"lmcache.mp.host": "grpc://localhost", "lmcache.mp.port": 5555'"$vmm"'}}' > "$out/server.log" 2>&1 & srv=$!
 trap 'kill $srv $lmc 2>/dev/null; wait $srv $lmc 2>/dev/null || true' EXIT
 for _ in $(seq 1 300); do
   curl -sf http://localhost:8014/health > /dev/null && break
