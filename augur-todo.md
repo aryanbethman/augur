@@ -9,7 +9,7 @@ Finished work lives in docs/accuracy.md and git history, not here.
 Rule for every change: output stays byte-identical unless the change is meant to move it, the six real-GPU replays
 stay exact, and the full test suite passes.
 
-Rule for large-scale runs (items 1, 2, 11): engines must be loaded as in production, so time goes to real
+Rule for large-scale runs (items 1, 2, 13): engines must be loaded as in production, so time goes to real
 scheduling work, not start-up, idle engines or a draining tail. scripts/baselines/speed.py's defaults do this:
 replicated ShareGPT at 10 req/s per GPU and SWE-bench at 0.2 sessions/s per GPU (the real single-GPU runs' rates).
 Report each run's busy share, mean batch against the real run's, and start-up CPU apart from the run
@@ -39,41 +39,49 @@ where the answer depends on token content and vLLM's own block ids (overlapping 
 speculation acceptance), on memory at scale, and on running a researcher's code unchanged. It will not win CPU per
 step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopted; docs/accuracy.md section 7).
 
-1. [ ] **Prefill/decode engines with workers** (the rest of the worker limits were lifted by 2026-12-06): needs a
-   redesign. A prefill's last step hands its call to a decode engine at that instant and the pull ending frees the
-   prefill's blocks, so pull starts and completions would pass between workers through main (docs/accuracy.md
-   section 7). Running ahead by the minimum KV transfer time alone gains nothing.
+1. [ ] **Prefill/decode engines with workers.** Worth at most 3.7-4.0x with 8 workers (measured 2026-12-26,
+   docs/accuracy.md section 7), less once the pulls' ends are ordered too. Design: windows that end at the next instant a
+   prefill can hand a call over (known when its step starts) or an unpulled call can start its pull; the decode placement
+   and the pulls' ends go through main, a handover applied in the instant it happens, after that instant's steps have
+   started. It is the riskiest change left in the event loop: byte-identical output or nothing.
 2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but GPU 1's clock
    lock hides timing, and augur and BLIS rank the routers differently at 64 and 1,024 engines. Settling which router
-   is best needs unlocked GPUs (rented, item 9).
+   is best needs unlocked GPUs (rented, item 11).
 
-## 2. Standalone and reusable
+## 2. Checks that need the 4060 Ti host (its NVIDIA driver is down since the reboot of 2026-12-26)
 
-3. [ ] **Install and run anywhere.** A clean `pip install` (needs vllm 0.33.0 and its dependencies from the network),
-   a Dockerfile, CI for the tests that need no fork, a setup script for the LLMServingSim fork and ASTRA-Sim
-   (still manual), and a LICENSE (needs the owner's choice). The wheel already builds offline and runs from outside
-   the repo with a shipped profile.
-4. [ ] **Push fork commit e8625e0** (feature/vllm-sim-20261114), which the shipped 4060 Ti profile's provenance points
-   at. Needs the owner, from a machine with access.
-5. [ ] **augur's vLLM upgrade.** Move augur to the next vLLM release: lines changed, the six real replays rerun, and
-   a decision change that only the new code produces. BLIS takes a median 9 days and 735-9,008 Go lines per release
-   (docs/accuracy.md section 5). Needs the new vLLM wheel (download).
-6. [ ] **Third-party and unreleased code on day one.** LMCache's connector unmodified, replayed against a real LMCache
-   run, and a vLLM release candidate or open pull request run without changes to augur. Needs downloads.
+Everything here is written and tested without a GPU; what is missing is the real run. About 15 min of GPU each.
 
-## 3. Needs rented GPUs
+3. [ ] **LMCache against a real server:** `scripts/real_lmcache_check.sh` (never run). Then replay with LMCache, for which
+   the step log lacks the lookups' answers and the loads' ends.
+4. [ ] **Clients that give up, for real:** `CLIENT_ARGS="--request-timeout-s 20" scripts/real_trace_run.sh`, replay it, and
+   measure how long a disconnect takes to reach the engine (augur assumes `--frontend-latency-ms`).
+5. [ ] **Real runs on vLLM 0.36:** the six replays, and async KV offload, where 0.36 decides differently from 0.33
+   (docs/accuracy.md section 8). Then the CPU term and the front-end constants, which are 0.33's.
 
-7. [ ] **H100 profiles** for Llama-3.1-70B TP4 out to 32k KV tokens (the shipped one stops at 2,048 KV tokens and
+## 3. Standalone and reusable
+
+6. [~] **Install and run anywhere.** Done: no GPU or driver needed, vLLM 0.33 to 0.36, `scripts/setup_fork.sh`, a Dockerfile
+   and a CI workflow. The setup script was run from scratch; the Docker build and the workflow were not. Open: a LICENSE (the
+   owner's choice).
+7. [ ] **Push fork commit e8625e0** (feature/vllm-sim-20261114), which the shipped 4060 Ti profile's provenance points
+   at. Needs the owner. The fork's checkout on anjuna3 borrowed its older git objects from a folder in /tmp that the
+   reboot of 2026-12-26 deleted: fetch them again first (a patch of e8625e0 is in ~/augur-dec26-backup).
+8. [ ] **An unreleased vLLM on day one:** a release candidate or an open pull request run without changes to augur.
+
+## 4. Needs rented GPUs
+
+9. [ ] **H100 profiles** for Llama-3.1-70B TP4 out to 32k KV tokens (the shipped one stops at 2,048 KV tokens and
    2,048 tokens per step; augur warns and reports steps_beyond_profile). About 4-12 GPU hours.
-8. [ ] **MoE with wider expert parallelism** than DP2 + EP2 of TP1 ranks: profile those layouts, then price them from
+10. [ ] **MoE with wider expert parallelism** than DP2 + EP2 of TP1 ranks: profile those layouts, then price them from
    tables. Today they fall back to the fork's legacy EP table (unverified; its collective rule was derived for two
    ranks, and DP rounds through ASTRA-Sim cost ~25 ms each). MoE TP8 has no profile to fit against.
-9. [ ] **Real prefill/decode replay** (one prefill and one decode engine; needs NIXL), and multi-GPU timing on
+11. [ ] **Real prefill/decode replay** (one prefill and one decode engine; needs NIXL), and multi-GPU timing on
    GPUs without a clock lock (GPU 1 here is locked).
-10. [ ] **The per-step CPU term on a second host.** 1.3 ms is one host's value (i7-12700, vLLM 0.33).
-11. [ ] **Engines across hosts:** the same worker sync over the network, for 100k+ GPUs.
+12. [ ] **The per-step CPU term on a second host.** 1.3 ms is one host's value (i7-12700, vLLM 0.33).
+13. [ ] **Engines across hosts:** the same worker sync over the network, for 100k+ GPUs.
 
-## 4. Parked
+## 5. Parked
 
 No work planned; kept so the findings are not lost.
 
@@ -82,8 +90,9 @@ No work planned; kept so the findings are not lost.
   measured per-GPU asymmetry of copy bandwidth under CPU memory load is not reproduced.
 - Tiered offload: a real-hardware check (CXL or a second memory pool); storage tiers (fs/obj) as more than a slow
   memory tier.
-- vLLM's tiering livelocks when one request's prefix needs more chunks than the CPU tier holds (promote, evict,
-  promote, ...); augur stops such a run after 60 s simulated without a token. Report upstream? Owner's call.
+- LMCache: storage behind its CPU cache, prefill/decode, DP, contention and kv-aware routing with it.
+- Not suggested by any measurement yet, and mostly logic of our own rather than vLLM's: autoscaling, engine failures,
+  prefill/decode role switching. LoRA needs step times nobody has profiled.
 - Accuracy refinements:
   - a delivery default per scheduling mode (the per-user run's TTFT is +16%, half a step counted twice);
   - the q=4 attention table looks low (ngram error grows ~0.2 us per context token);
@@ -96,7 +105,7 @@ No work planned; kept so the findings are not lost.
   - profiling: a second `augur.profile` run to measure run-to-run noise, and why GEMMs at 512-2,048 tokens came
     out 5.5% faster on 2026-11-30 than in the shipped profile;
   - structured outputs: later structured calls wait 78 ms longer than plain ones in the real run, 3 ms in augur;
-    grammars with speculative decoding; the backend's 580 ms start-up blocks only the first request.
+    grammars with EAGLE or MTP drafts; the backend's 580 ms start-up blocks only the first request.
 - LLMServingSim's scheduler against vLLM's under a cut KV cache: higher session rates did not separate them
   (docs/accuracy.md section 4), because KV, not the rate, sets the batch.
 - Front end: token-id prompts (the trace client) and other hosts.

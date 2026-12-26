@@ -110,8 +110,10 @@ compile 4.8 ms mean (choice 1.3, JSON 4.5, regex 16.7), a cached grammar 0.09 ms
 grammar 580 ms, and 23 us per structured request a step (bitmask 17.4, grammar advance 3.6). The first structured
 request's TTFT is 585 ms real against 647 ms in augur. Later structured calls waited 78 ms longer than plain ones in
 the real run, against 3 ms in augur; the cause is not found. That real run was on GPU 1, whose clock is locked, so
-only its decisions and the compile delay are compared, not its step times. Structured outputs are refused with
-workers, DP, prefill/decode engines and speculative decoding. BLIS has no structured outputs.
+only its decisions and the compile delay are compared, not its step times. Since
+2026-12-26 they also run with workers, DP, prefill/decode engines and ngram speculation (vLLM checks each draft against
+the grammar; EAGLE and MTP are refused, as their drafts are not real tokens). A test holds all of these, and a cache
+small enough to preempt, to the same output tokens for every call. BLIS has no structured outputs.
 
 ## 2. Step times: the profile
 
@@ -753,8 +755,10 @@ that its parity commits cite no release. Four ports are stamped:
   and KV files alone took 702 lines for 0.33.0, and 0.34.0 took 735 in all.
 - **Caveats:** 0.34.0 was ported from a main-branch commit dated after the release, not the tag; 0.33.0 has no GitHub
   release, so its tag date is used; the work spans three BLIS repositories (inference-sim, blis-vllm, blis-schemas)
-  and Go in other repositories is not counted. BLIS now pins 0.34.0 while augur is still on 0.33.0;
-  augur's own move to a newer vLLM, for comparison, is not done yet.
+  and Go in other repositories is not counted. BLIS pinned 0.34.0 on 2026-12-06.
+- **augur's own move** (2026-12-26, section 8): one code base runs 0.33.0 to 0.36.0, 0.36.0 the day after its release.
+  Outside tests it took a 125-line module for the differences and 78 added lines in five other files. No scheduling
+  code was written: it is vLLM's.
 
 ## 6. Research code written once for vLLM and augur
 
@@ -1027,7 +1031,11 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   DP group, and it runs in one worker, so DP gains nothing from workers. Prefill/decode needs a redesign: a prefill's
   last step hands its call to a decode engine at that instant, and the decode engine's pull ending frees the prefill
   engine's blocks, so workers would meet at every handoff. Running ahead by the minimum KV transfer time covers only
-  the second direction, tens of microseconds against millisecond steps.
+  the second direction, tens of microseconds against millisecond steps. What it could give (measured 2026-12-26 on one
+  process: the CPU time of the engine steps between two handoffs, dealt to workers): at 4 + 12 and 16 + 48 engines and
+  10 req/s per GPU there are 14-22 steps between handoffs, which bounds the speed-up at 2.6-2.8x with 4 workers,
+  3.7-4.0x with 8 and 4.8-5.8x with 16, with 150 us per meeting. Ordering the pulls' ends as well adds meetings, so a
+  real one would stay below that.
 - **Since 2026-11-30:**
   - The main process no longer draws a prompt's filler ids: it ships a recipe (head, seed key, count), and the
     worker that receives it draws the same ids. It still draws them when the router reads the prompt
@@ -1100,6 +1108,73 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
 - **Gain:** 5-7% CPU per step: 705 → 660 µs (ShareGPT) and 209 → 199 µs (SWE-bench) at 256 GPUs.
 - **Why not adopted:** too small for a build tied to the vLLM and Python versions, an import hook, and compiled
   frames that profilers cannot see. The branch `perf/cython-vllm-20261126` keeps it.
+
+## 8. vLLM 0.33 to 0.36, no GPU, and LMCache (2026-12-26)
+
+**No GPU at all.** With no working NVIDIA driver vLLM settles on a platform with no device and cannot build its
+configuration, so augur used to stop there. It now gives vLLM its own CUDA platform, answering for an RTX 4060 Ti
+(`augur/vllm_platform.py`). One trap: without a device vLLM also leaves out Triton and falls back to its V1 model runner,
+which schedules differently; augur takes vLLM's own path for a process that sees no device yet, which keeps Triton. On a
+host whose driver was down, the eight recorded real runs below replay exactly, as they did with the GPU.
+
+**The recorded real runs on vLLM 0.33 and 0.36.** All were recorded on vLLM 0.33 (section 1). Replayed on 0.36 they show
+what the scheduler of 0.36 would have decided at the same arrivals and step times (`--block-size 16`, 0.33's default):
+
+| Real run | 0.33: identical steps | 0.36: identical steps |
+| --- | --- | --- |
+| ShareGPT 300, sync / async | 3,402 / 3,402 and 3,250 / 3,250 | the same |
+| ShareGPT 300, ngram k=3, sync / async | 1,653 / 1,653 and 1,760 / 1,760 | the same |
+| SWE-bench 50 sessions, sync / async | 11,030 / 11,030 and 11,214 / 11,214 | the same |
+| SWE-bench, 16 GiB KV offload, sync | 11,396 / 11,396 | the same |
+| SWE-bench, 16 GiB KV offload, async | 11,136 / 11,136 | 7,216 / 11,136 |
+
+In the last one the first difference is step 4,172: 0.33 computes a 1,650-token prompt of which 32 tokens are cached,
+while 0.36 still finds 1,376 more in the CPU tier and waits 0.5 s for them. Which change in vLLM keeps them there was not
+traced. No real run on 0.36 has been made.
+
+What else changed, found by running augur's test suite on the newer versions:
+- **The default KV block is 64 tokens since 0.34, not 16.** `--block-size` now defaults to the installed vLLM's own value. A
+  `--num-gpu-blocks` taken from a 0.33 run needs `--block-size 16`.
+- **A slow second KV tier no longer holds calls up.** 0.36 gives each request a budget for bringing chunks back from
+  a secondary tier and recomputes the rest. Ten sessions behind a 0.05 GB/s tier: mean TTFT 492 ms on 0.33, 76 ms on
+  0.36; at 100 GB/s both give 66.9 ms. The endless promote-and-evict loop augur stops after 60 s is gone with it.
+
+The suite passes on 0.33 and 0.36 (one comparison needs the fork's commit e8625e0, which is not on GitHub yet). On 0.34 and 0.35 eleven configurations were run (sync, async, preemption, prefill/decode,
+offload, tiers, speculation, kv-aware routing, MoE DP, workers, cancellation), not the suite.
+
+**Calls the client gives up** (`--request-timeout-s`, `cancel_after_ns`). vLLM's own abort runs when the disconnect
+reaches the engine: the client's time plus `--frontend-latency-ms` (an assumption; a disconnect's way through the API
+server was not measured). A real engine core handles an abort that comes in during a step just after it, before the
+step's outputs; augur, which applied those at the step's start, reaches the same scheduler state, as nothing is scheduled
+in between. A call whose last token was still on its way when the client left counts as given up. Checked by tests: no
+request or KV block is left behind (ten configurations, offload, contention, prefill/decode and DP included), workers
+give the same bytes, and a run replays its own log exactly. The step log now holds aborts, so a real run with
+`CLIENT_ARGS="--request-timeout-s S" scripts/real_trace_run.sh` can be replayed. None has been made.
+
+**Mixed clusters** (`--engine-group`). Each group is priced and sized as a run of its own; groups equal to the run's flags
+give the same bytes as no groups. The routers are vLLM's and know nothing of the GPUs behind them. No real mixed cluster was
+compared.
+
+**LMCache** (`--lmcache-gib`; 0.5.9 on vLLM 0.33 and 0.6.0rc2 on vLLM 0.36, where 0.5.9 does not run). LMCache now runs as a server beside vLLM. augur runs its connector inside vLLM's
+scheduler and its `BaseL1Manager`, eviction policy and eviction controller unmodified, and replaces the server
+process, the copies and the memory. Assumed: one copy stream per GPU at the offload bandwidth (LMCache uses one CUDA stream
+for loads and stores), and 200 us per request to the server, the mean of 2,000 calls to an idle LMCache 0.5.9 server on the
+i7-12700 (median 174, p99 442). Checked by tests: every full prompt chunk is stored once, a load takes the link's time
+plus the lookup's to within 10 ns, and no lock, half-written chunk or KV block is left after a run, aborted calls included.
+Not modelled: storage behind the CPU cache, unfull chunks, lazy offload, KV events, pool fragmentation, and the 300 s
+after which LMCache lets go of an aborted lookup's locks (here at once). Not supported with prefill/decode, DP,
+contention, kv-aware routing or replay. **Not compared with a real LMCache run**: `scripts/real_lmcache_check.sh` is
+ready for a GPU.
+
+**Least-loaded routing counts every call in flight.** Until 2026-12-26 augur's count for an engine left out calls whose KV
+was still on its way from a connector, so with prefill/decode a decode engine busy pulling looked idle. It is now vLLM's own
+count. Of eight configurations compared with the version before (sync, async with cache-aware routing, workers, offload
+with contention, speculation, roofline at TP2, MoE DP, prefill/decode) only prefill/decode changed, and only by this.
+
+**Two replay bugs fixed.** Calls that reached the engine in the same nanosecond were replayed in the order of their
+names, not the log's (only augur's own logs have such ties). And a synchronous step was taken to last until the next step
+that computed something, so an engine waiting for KV over a slow link seemed to be in one long step; it now lasts until the
+next schedule. The real runs' replays are unchanged.
 
 ## Modeled, not yet checked against real vLLM
 
@@ -1215,8 +1290,7 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
 
 ## Not modeled yet
 
-- Pipeline parallelism; LMCache; storage tiers (files, object stores) as
-  anything but a slower memory tier.
+- Pipeline parallelism; storage tiers (files, object stores) as anything but a slower memory tier.
 - API-server time as a function of prompt length (one constant now).
 - On the shipped tables: MoE at TP 8, and DP layouts other than DP2 + EP2 of
   TP1 ranks (they use the fork). TP4 is shipped for the projected bundle only

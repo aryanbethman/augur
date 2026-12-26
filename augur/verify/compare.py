@@ -21,8 +21,9 @@ METRICS = ["TTFT", "TPOT", "latency", "end_time", "queuing_delay"]
 
 
 def load(path: str) -> dict[int, dict]:
+    """The answered calls of a result CSV (one the client gave up on has no latency to compare)."""
     with open(path) as f:
-        return {int(r["request id"]): r for r in csv.DictReader(f)}
+        return {int(r["request id"]): r for r in csv.DictReader(f) if r.get("cancelled") != "1"}
 
 
 def _by_call(rows: dict[int, dict]) -> dict[tuple, dict]:

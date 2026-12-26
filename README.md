@@ -20,7 +20,7 @@ augur bench --model Qwen/Qwen3-1.7B --dataset-name random \
 Requests and arrival times are sampled with vLLM's own benchmark code (same
 seed, same requests), and the report is vLLM's `calculate_metrics`. Any augur
 engine flag passes through. Outputs always run to their requested length.
-`--max-concurrency` is refused: augur does not model a client-side cap yet.
+`--max-concurrency` holds requests back in the client as vLLM's benchmark does.
 
 Unset `--max-num-seqs` and `--max-num-batched-tokens` take the values `vllm
 serve` picks for the simulated GPU (`--hbm-gb`, `--hardware`), from vLLM's own
@@ -30,6 +30,10 @@ table: 256 / 2,048 below 70 GB, 1,024 / 8,192 from 70 GB (A100s stay at 256 /
 After the report it prints how far each metric moves when step times change by
 ±1% (`--sensitivity`, 0 to turn off). Near saturation TTFT can move by tens of
 percent, on real hardware too; read it as a range there.
+
+Clients can give up: `--request-timeout-s S`, or a `cancel_after_ns` on a call in
+the trace, closes the call after that long and vLLM aborts it, wherever it is
+(waiting, running, pulling KV). Such calls are reported apart from the others.
 
 For traces (one JSON line per request or agent session; the format is described
 in `augur/trace/workload.py` and is LLMServingSim's), run augur directly:
@@ -91,7 +95,19 @@ Workers sync only where engines interact: at arrivals for routers that read engi
 in windows bounded by the delivery latency. It does not yet support prefill/decode engines,
 `--contention on` or replay (docs/accuracy.md section 7); a DP group runs in one worker.
 `--structured-outputs` serves calls that carry `structured_outputs` (JSON schema, regex, choice or grammar) through
-vLLM's own xgrammar path; grammar compiles and bitmasks cost virtual time (docs/accuracy.md section 1).
+vLLM's own xgrammar path, also with prefill/decode, DP and ngram speculation; grammar compiles and bitmasks cost
+virtual time (docs/accuracy.md section 1).
+
+`--engine-group "COUNT [FLAG ...]"` (repeatable) builds a mixed cluster: each group's
+engines take their own GPU, TP, memory, batch limits and offload on top of the run's
+flags, e.g. `--engine-group "2 --hardware H100" --engine-group "8 --hardware RTX4060Ti"`.
+The summary reports each group. With prefill/decode the groups fill the prefill engines first.
+
+`--lmcache-gib G` runs LMCache: its own vLLM connector and its own CPU cache manager and
+eviction policy, unmodified (`pip install 'augur[lmcache]'`; vLLM 0.36 needs LMCache 0.6), with augur in place of the
+LMCache server process and the copies. `--lmcache-engines-per-server N` lets N engines share
+a server, so one loads what another stored. Not checked against a real LMCache server yet
+(docs/accuracy.md section 8).
 
 `--contention on` turns every KV transfer (offload, tiers, prefill/decode
 pulls) into a flow through shared resources (PCIe links, the host's PCIe root
@@ -138,6 +154,8 @@ augur/
     nixl.py            vLLM's NIXL connector with its network handshake off
     offload.py         KV offload to CPU: the GPU-worker half of vLLM's OffloadingConnector
     tiers.py           simulated secondary KV tiers (CXL, memory pools) for vLLM's offload tiering
+    lmcache.py         LMCache's connector and cache manager, with its server on the virtual clock
+    vllm_compat.py     where vLLM 0.33 to 0.36 differ
     models.py          model configs without weights
     kvspec.py          each layer's KV-cache spec, from vLLM's model built on the meta device
   cost/                step pricing (interface in __init__.py)
@@ -165,8 +183,13 @@ augur-todo.md          open work, in priority order
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[test]"
-.venv/bin/python -m pytest      # about 215 tests; those comparing with LLMServingSim need its fork
+.venv/bin/python -m pytest      # about 550 tests; those comparing with LLMServingSim need its fork
 ```
+
+No GPU, driver or CUDA install is needed. The `Dockerfile` builds an image with `augur` as its
+entry point. vLLM 0.33 to 0.36 work: the real-GPU checks were made on 0.33, and augur follows the
+installed version's defaults (KV blocks are 64 tokens since 0.34, not 16; docs/accuracy.md section 8).
+`scripts/setup_fork.sh` clones and builds the LLMServingSim fork for the parts that need it.
 
 That is all for the GPUs and models augur ships profiles for
 (`python -m augur.cost.profiles` lists them): `augur` and `augur bench` use

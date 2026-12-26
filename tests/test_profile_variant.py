@@ -36,7 +36,7 @@ def test_check_accepts_model_tp_only_under_the_variant(tmp_path):
 
 
 def run_augur(*args):
-    return subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", *args], capture_output=True, text=True,
+    return subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--block-size", "16", *args], capture_output=True, text=True,
                           env=dict(os.environ, VLLM_LOGGING_LEVEL="WARNING"))
 
 
@@ -88,7 +88,7 @@ def test_tp4_ep4_on_a_four_instance_config_prices_like_one_instance(tmp_path):
             "num_instances": n, "cpu_mem": {"mem_size": 512, "mem_bw": 256, "mem_latency": 0},
             "instances": [dict(inst) for _ in range(n)]}]}))
         out = tmp_path / f"r{n}.csv"
-        r = subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--model", QWEN, "--workload", src,
+        r = subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--block-size", "16", "--model", QWEN, "--workload", src,
                             "--num-entries", "1", "--tp", "4", "--enable-expert-parallel", "--engines", str(n),
                             "--hbm-gb", "96", "--max-model-len", "65536", "--hardware", "RTXPRO6000",
                             "--cost", "llmservingsim", "--profile-variant", VARIANT,

@@ -15,6 +15,9 @@ jobs:
       matrix:
         vllm: ["0.33.0", "0.36.0"]
         shard: [0, 1, 2, 3]
+        include:  # the LMCache that runs with each
+          - {vllm: "0.33.0", lmcache: "0.5.9"}
+          - {vllm: "0.36.0", lmcache: "0.6.0rc2"}
     env:
       SHARDS: 4
       OMP_NUM_THREADS: 1
@@ -28,7 +31,7 @@ jobs:
       - name: Install
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python --no-cache "vllm==${{ matrix.vllm }}" -e ".[test,lmcache]"
+          uv pip install --python .venv/bin/python --no-cache "vllm==${{ matrix.vllm }}" "lmcache==${{ matrix.lmcache }}" -e ".[test]"
       - name: Fetch the tokenizer the structured-output tests need
         run: |
           .venv/bin/python - <<'P'

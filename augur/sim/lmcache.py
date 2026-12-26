@@ -1,6 +1,6 @@
 """LMCache on the virtual clock: its vLLM connector and cache manager, unmodified, with no server process and no GPU.
 
-LMCache (0.5.9 and later) runs as a server beside vLLM. Its connector (``LMCacheMPConnector``) lives in vLLM's scheduler
+LMCache (checked with 0.5.9 on vLLM 0.33 and 0.6.0rc2 on vLLM 0.36) runs as a server beside vLLM. Its connector (``LMCacheMPConnector``) lives in vLLM's scheduler
 and worker and talks to the server through one interface, ``RequestClient``. Here:
 
 * The scheduler half of the connector is LMCache's own, inside vLLM's own scheduler: which chunks to look up, what to
@@ -213,7 +213,10 @@ class Client:
     def close(self) -> None:
         return None
 
-    def lookup(self, key, tp_size: int):
+    def report_request_snapshot(self, snapshot):
+        return _done()  # observability (0.6)
+
+    def lookup(self, key, tp_size: int, engine_id: str | None = None):
         s = self.sessions.setdefault(key.request_id, _Session())
         s.lookup, self.model_name = key, key.model_name
         return _done()  # its answer's time is in the status query's, sent at once
@@ -399,15 +402,31 @@ class _Range:
         self.cache_salt = cache_salt
 
 
+def mismatch() -> str | None:
+    """Why this LMCache cannot run with this vLLM, or None. Called by: connector_config, tests."""
+    from importlib.metadata import version
+
+    from vllm.v1 import kv_cache_interface
+    v = version("lmcache")
+    group = getattr(kv_cache_interface, "KVCacheGroup", None)  # since 0.34; 0.36 dropped the attribute LMCache 0.5 reads
+    if v.startswith("0.5.") and group is not None and not hasattr(group, "distinct_specs"):
+        return f"LMCache {v} does not run with vLLM {version('vllm')}, on a real server either: it needs LMCache 0.6"
+    return None
+
+
 def connector_config(spec: LMCacheSpec) -> dict:
     """KVTransferConfig arguments of an engine with LMCache, as --kv-transfer-config takes them on a real server.
     Called by: SimEngine._kv_transfer_config."""
+    if why := mismatch():
+        raise ValueError(why)
     extra = dict(spec.extra)
     bad = [k for k in UNMODELLED if extra.get(k)]
     if bad:
         raise ValueError(f"--lmcache-extra-config: augur does not model {', '.join(bad)}")
     extra.update({"lmcache.mp.host": "grpc://augur", "lmcache.mp.port": 0, "lmcache.mp.mq_timeout": NEVER_S,
-                  "lmcache.mp.heartbeat_interval": NEVER_S})
+                  "lmcache.mp.heartbeat_interval": NEVER_S,
+                  # How another process would map the GPU's KV memory; the other way needs vLLM 0.36 to measure a real GPU.
+                  "lmcache.mp.use_vmm_api": False})
     return {"kv_connector": CONNECTOR, "kv_connector_module_path": CONNECTOR_MODULE, "kv_role": "kv_both",
             "kv_connector_extra_config": extra}
 

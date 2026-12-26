@@ -248,7 +248,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-num-seqs", type=int, default=None,
                    help="default: what `vllm serve` picks for the simulated GPU (--hbm-gb, --hardware)")
     p.add_argument("--block-size", type=int, default=None,
-                   help="tokens per KV block (default: the installed vLLM's own, 16 in 0.33 and 64 in 0.36)")
+                   help="tokens per KV block (default: the installed vLLM's own, 16 in 0.33, 64 since 0.34)")
     p.add_argument("--scheduler-cls", default=None, metavar="DOTTED.PATH",
                    help="a vLLM scheduler class (a Scheduler subclass, or AsyncScheduler with --async-scheduling) to "
                         "decide every step; --step-log-vllm still logs (the class is wrapped)")

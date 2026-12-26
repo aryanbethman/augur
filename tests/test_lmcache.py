@@ -9,6 +9,9 @@ import pytest
 pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
 
 from augur import cli  # noqa: E402
+from augur.sim.lmcache import mismatch  # noqa: E402
+
+pytestmark = pytest.mark.skipif(mismatch() is not None, reason=str(mismatch()))
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--fixed-step-ms", "8", "--block-size", "16", "--num-gpu-blocks", "300", "--max-num-seqs", "16",
         "--max-model-len", "4096", "--max-num-batched-tokens", "2048", "--quiet", "--kv-offload-gbps", "12"]

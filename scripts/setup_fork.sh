@@ -5,6 +5,10 @@
 #   PYTHON=...    the environment augur runs in (default: .venv/bin/python here, else python3)
 #   FORK_URL, FORK_REF   another repository or branch
 # Needs git, cmake, a C++17 compiler, and protobuf (Debian/Ubuntu: apt install cmake g++ protobuf-compiler libprotobuf-dev).
+# Without root: conda create -p DIR -c conda-forge protobuf libprotobuf, then PATH=DIR/bin:$PATH CMAKE_PREFIX_PATH=DIR
+# LD_LIBRARY_PATH=DIR/lib in front of this script.
+# LMCache pins protobuf below 7, which the fork's Chakra package needs: keep the two in separate environments, or install
+# protobuf 7 last (pip complains; both test suites pass).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dir=${1:-${AUGUR_FORK:-$HOME/llmss-vllm-sim-20261114}}

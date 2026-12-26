@@ -179,6 +179,8 @@ class SimEngine:
             # --kv-offloading-size cannot name secondary tiers.
             kv_offloading_size=None if tiered else spec.kv_offload_gib,
             kv_offloading_backend="native",
+            # 0.36 would size the cache from the memory it measures after warming up: augur gives it the size.
+            **({"enable_extensible_kv_cache": False} if hasattr(EngineArgs, "enable_extensible_kv_cache") else {}),
         )
         self.ctx.defer_cost = spec.data_parallel_size > 1
         if spec.speculative:

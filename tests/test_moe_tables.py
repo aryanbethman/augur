@@ -32,7 +32,7 @@ def run_augur(*args, fork=None):
     env = dict(os.environ, VLLM_LOGGING_LEVEL="WARNING", HF_HUB_OFFLINE="1")
     if fork is not None:
         env["AUGUR_FORK"] = fork
-    return subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--model", QWEN, *args],
+    return subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--block-size", "16", "--model", QWEN, *args],
                           capture_output=True, text=True, env=env)
 
 
