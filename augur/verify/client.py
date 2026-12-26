@@ -34,7 +34,9 @@ from augur.trace.workload import Call, Session, Workload
 
 class Client:
     def __init__(self, url: str, model: str, workload: Workload, tokens_out: str | None,
-                 max_concurrency: int | None = None, request_timeout_s: float | None = None):
+                 max_concurrency: int | None = None, request_timeout_s: float | None = None,
+                 prefill_url: str | None = None):
+        self.prefill_url = prefill_url and prefill_url.rstrip("/") + "/v1/completions"
         self._slots = asyncio.Semaphore(max_concurrency) if max_concurrency else None
         self.request_timeout_ns = int(request_timeout_s * 1e9) if request_timeout_s else None
         self.url = url.rstrip("/") + "/v1/completions"
@@ -68,6 +70,14 @@ class Client:
             body.update(min_tokens=0, ignore_eos=False, structured_outputs=call.structured)
         if call.priority:  # a server on the fcfs policy refuses any priority, so only send one that was set
             body["priority"] = call.priority
+        if self.prefill_url:
+            try:
+                body["kv_transfer_params"] = await self._prefill(http, call, body)
+            except (aiohttp.ClientError, TimeoutError, ConnectionError, RuntimeError) as e:
+                self.failed.append((call.call_id, f"prefill: {type(e).__name__}: {e}"))
+                return
+            rec.prefill_done_ns = self._now()
+            body["request_id"] = f"augur.{call.call_id}@d."
         generated: list[int] = []
         limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
         patience = asyncio.timeout(min(limits) / 1e9 if limits else None)
@@ -104,6 +114,20 @@ class Client:
             return
         self.recorder.done.append(rec)
         self._write_tokens(call, generated)
+
+    async def _prefill(self, http: aiohttp.ClientSession, call: Call, body: dict) -> dict:
+        """Prefill/decode: one token from the prefill server, as vLLM's proxy asks for it; returns what the decode server
+        needs to pull the KV. Called by: _send_now."""
+        ask = {**body, "stream": False, "max_tokens": 1, "min_tokens": 1, "request_id": f"augur.{call.call_id}@p.",
+               "kv_transfer_params": {"do_remote_decode": True, "do_remote_prefill": False, "remote_engine_id": None,
+                                      "remote_block_ids": None, "remote_host": None, "remote_port": None}}
+        async with http.post(self.prefill_url, json=ask) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:200]}")
+            params = (await resp.json()).get("kv_transfer_params")
+        if not params:
+            raise RuntimeError("the prefill server returned no kv_transfer_params (is it a kv_producer?)")
+        return params
 
     def _write_tokens(self, call: Call, generated: list[int]) -> None:
         if self._tok_f:
@@ -150,11 +174,12 @@ def main(argv=None) -> int:
     p.add_argument("--request-timeout-s", type=float, default=None,
                    help="as augur's: close the connection of a call unanswered for this long (a call's own "
                         "cancel_after_ns counts too)")
+    p.add_argument("--prefill-url", default=None, help="prefill/decode: the prefill server; --url is then the decode server's")
     a = p.parse_args(argv)
     ensure_parent_dir(a.output)
     ensure_parent_dir(a.tokens_out)
     client = Client(a.url, a.model, Workload(a.workload, max_entries=a.num_entries, filler_vocab=a.filler_vocab),
-                    a.tokens_out, a.max_concurrency, a.request_timeout_s)
+                    a.tokens_out, a.max_concurrency, a.request_timeout_s, a.prefill_url)
     rec = asyncio.run(client.run())
     rec.write_csv(a.output)
     summary = rec.summary()

@@ -1,10 +1,12 @@
 """Workloads for a blind accuracy test: made from nothing augur was fitted on, so predict first, then run for real.
 
-    python scripts/blind_workloads.py OUTDIR [--seed 20261226]
+    python scripts/blind_workloads.py OUTDIR [--set 1|2] [--seed N]
 
 chat_light / chat_heavy  lognormal prompts and answers, Poisson arrivals below / above what one RTX 4060 Ti serves
 longdoc                  3,000-7,500-token prompts with short answers
 multiturn                sessions of 3-8 turns whose prompts repeat the history, four system prompts, pauses between turns
+Set 2 has other seeds and loads, and
+bursts                   chat requests arriving 10 to 40 at once, quiet in between
 All fit --max-model-len 8192.
 """
 
@@ -25,6 +27,18 @@ def chat(rng, n: int, rate: float) -> list[dict]:
                      "output_toks": min(1200, max(8, int(rng.lognormvariate(math.log(220), 0.8)))),
                      "arrival_time_ns": int(t * 1e9)})
         t += rng.expovariate(rate)
+    return rows
+
+
+def bursts(rng, n: int, gap_s: float) -> list[dict]:
+    """Chat requests in bursts of 10 to 40 within half a second, ``gap_s`` apart on average. Called by: main."""
+    rows, t = chat(rng, n, 1.0), 1.0
+    i = 0
+    while i < n:
+        size = rng.randint(10, 40)
+        for row, at in zip(rows[i:i + size], sorted(rng.random() * 0.5 for _ in range(size))):
+            row["arrival_time_ns"] = int((t + at) * 1e9)
+        i, t = i + size, t + 0.5 + rng.expovariate(1 / gap_s)
     return rows
 
 
@@ -59,13 +73,17 @@ def multiturn(rng, n: int, rate: float) -> list[dict]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out")
-    p.add_argument("--seed", type=int, default=20261226)
+    p.add_argument("--set", type=int, default=1, choices=[1, 2])
+    p.add_argument("--seed", type=int, default=None)
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    made = {"chat_light": (chat, 300, 2.0), "chat_heavy": (chat, 400, 4.5), "longdoc": (longdoc, 150, 0.8), "multiturn": (multiturn, 70, 0.6)}
+    made = [{"chat_light": (chat, 300, 2.0), "chat_heavy": (chat, 400, 4.5), "longdoc": (longdoc, 150, 0.8), "multiturn": (multiturn, 70, 0.6)},
+            {"chat_mid": (chat, 400, 3.2), "longdoc_fast": (longdoc, 180, 1.1), "multiturn_busy": (multiturn, 110, 1.1),
+             "bursts": (bursts, 400, 7.0)}][a.set - 1]
+    seed = a.seed if a.seed is not None else (20261226, 777000)[a.set - 1]
     for i, (name, (f, n, rate)) in enumerate(made.items()):
         with open(os.path.join(a.out, f"{name}.jsonl"), "w") as g:
-            for row in f(random.Random(a.seed + i), n, rate):
+            for row in f(random.Random(seed + i), n, rate):
                 g.write(json.dumps(row) + "\n")
 
 
