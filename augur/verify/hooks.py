@@ -14,6 +14,7 @@ decision is still vLLM's. Set ``AUGUR_STEP_LOG=<path>``; each process writes
      "pre": [rid...]}
     {"ev": "upd",   "t": ns, "k": step, "out": {rid: n}, "fin": [rid...], "left": n,
      "jobs": [id...], "recv": [rid...], "xfer": {"load": [bytes, s, n], "store": [...]}}
+    {"ev": "abort", "t": ns, "rids": [rid...]}   (requests whose client disconnected)
     {"ev": "grammar", "t": ns, "rid": ..., "dur": ns}   (a real server: the pool thread compiled a structured-output
      request's grammar from ``t`` for ``dur``; this and the request's schedule are all replay needs of it)
 
@@ -44,6 +45,7 @@ from typing import Callable
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 CLOCK: Callable[[str], int] = lambda phase: time.monotonic_ns()
 
@@ -120,6 +122,13 @@ class _LoggingMixin:
         if log:
             log.write({"ev": "add", "t": CLOCK("add"), "rid": request.request_id,
                        "prompt": request.num_prompt_tokens, "arr": request.arrival_time})
+
+    def finish_requests(self, request_ids, finished_status):
+        gone = super().finish_requests(request_ids, finished_status)
+        log = self._logger()
+        if log and gone and finished_status == RequestStatus.FINISHED_ABORTED:
+            log.write({"ev": "abort", "t": CLOCK("abort"), "rids": sorted(r.request_id for r in gone)})
+        return gone
 
     def schedule(self, *args, **kwargs):
         t = CLOCK("sched")

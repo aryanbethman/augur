@@ -48,3 +48,35 @@ def test_a_timeout_fails_only_its_call(tmp_path):
     asyncio.run(client._send(TimedOut(), next(iter(workload.entries()))))
     assert client.failed == [("req_0", "TimeoutError: no response")]
     assert client.recorder.done == []
+
+
+def test_a_call_given_up_closes_its_connection_and_ends_its_session(tmp_path):
+    """The server streams one token and then nothing: the client leaves after 0.2 s, and the session with it."""
+    closed = []
+
+    async def stall(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+        line = b'data: {"choices": [{"token_ids": [5], "text": "a"}]}\n\n'
+        writer.write(hex(len(line))[2:].encode() + b"\r\n" + line + b"\r\n")
+        await writer.drain()
+        while await reader.read(1000):  # the rest of the request, then the end of the connection
+            pass
+        closed.append(True)
+        writer.close()
+
+    path = tmp_path / "s.jsonl"
+    call = {"input_toks": 8, "output_toks": 4, "tool_duration_ns": 0}
+    path.write_text(json.dumps({"session_id": "s", "arrival_time_ns": 0, "sub_requests": [call, call]}) + "\n")
+
+    async def go():
+        server = await asyncio.start_server(stall, "127.0.0.1", 0)
+        async with server:
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            client = Client(url, "m", Workload(str(path), filler_vocab=2000), None, request_timeout_s=0.2)
+            rec = await client.run()
+            await asyncio.sleep(0.1)
+            return client, rec
+    client, rec = asyncio.run(go())
+    assert [(r.call_id, len(r.token_times)) for r in rec.cancelled] == [("s#0", 1)] and not rec.done and not client.failed
+    assert closed == [True]

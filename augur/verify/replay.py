@@ -69,9 +69,8 @@ def steps(events: list[dict]) -> list[tuple[dict, dict | None]]:
 class ReplayCost:
     """Step k costs what step k took in the log.
 
-    If the engine still had unfinished requests after step k, the next step
-    followed at once, so the duration runs to the next step's start (vLLM's
-    loop overhead included). Otherwise it runs to step k's own update."""
+    If the engine still had unfinished requests after step k, its next schedule
+    followed at once, so the duration runs to that (vLLM's loop overhead included). Otherwise it runs to step k's own update."""
 
     durations: list[int]
     starts: list[int] = field(default_factory=list)  # each step's logged start, log time 0 = first event
@@ -181,7 +180,9 @@ class ReplayCost:
         d = []
         for i, (s, u) in enumerate(st):
             if u["left"] > 0 and i + 1 < len(st):
-                d.append(st[i + 1][0]["t"] - s["t"])
+                # To the next schedule, also one that found nothing to run: an engine whose requests all wait for KV to
+                # arrive (prefill/decode over a slow link) is idle, not in a long step.
+                d.append(sched_t.get(s["k"] + 1, st[i + 1][0]["t"]) - s["t"])
             else:
                 d.append(u["t"] - s["t"])
         return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
@@ -236,6 +237,7 @@ class ReplayWorkload(Workload):
     _arrivals: dict = field(default_factory=dict)
     _arr_time: dict = field(default_factory=dict)  # logged Request.arrival_time (a scheduler may order by it)
     _after_sched: set = field(default_factory=set)
+    _aborts: dict = field(default_factory=dict)
 
     def __post_init__(self):
         super().__post_init__()
@@ -246,6 +248,8 @@ class ReplayWorkload(Workload):
             for e in ev:
                 if e["ev"] == "sched":
                     last_sched_t = e["t"]
+                elif e["ev"] == "abort":
+                    self._aborts.update((call_id(rid), e["t"] - t0) for rid in e["rids"])
                 elif e["ev"] == "add":
                     if e["rid"].endswith("@d"):
                         continue  # a decode engine's request follows its prefill (PD): not a client arrival
@@ -275,6 +279,7 @@ class ReplayWorkload(Workload):
                 continue  # not in this run (e.g. a shorter run of the trace)
             c.arrival_ns = t
             c.arrival_time = self._arr_time.get(c.call_id)
+            c.abort_ns, c.cancel_after_ns = self._aborts.get(c.call_id), None  # when the client gave up is in the log
             c.session_id = None  # released by time, not by the previous call
             c.after_step_start = c.call_id in self._after_sched
             out.append(c)

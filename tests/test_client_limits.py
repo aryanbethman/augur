@@ -136,3 +136,19 @@ def test_a_call_waiting_for_a_slot_has_not_started_its_timeout(monkeypatch, tmp_
 def test_limits_must_be_positive(bad, workload, capsys):
     assert cli.main([*SMALL, *FIXED, "--workload", workload, *bad]) == 2
     assert "must be positive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("config", ["sync", "async", "ngram async", "kv offload", "prefill/decode sync", "prefill/decode async"])
+def test_a_run_with_calls_given_up_replays_its_own_log_exactly(monkeypatch, tmp_path, impatient, config):
+    from augur.verify.replay import compare_runs, compare
+    args = [*SMALL, *CONFIGS[config], "--workload", impatient]
+    _, _, rows = simulate(monkeypatch, tmp_path, *args, "--step-log-vllm", str(tmp_path / "orig"))
+    several = "--prefill-engines" in args
+    log = str(tmp_path / "orig") if several else str(next(tmp_path.glob("orig.*.jsonl")))
+    _, _, again = simulate(monkeypatch, tmp_path, *args, "--replay-durations", log, "--step-log-vllm", str(tmp_path / "rep"))
+    results = compare_runs(log, str(tmp_path / "rep")) if several else {0: compare(log, str(next(tmp_path.glob("rep.*.jsonl"))))}
+    for engine, r in results.items():
+        assert r["steps_a"] == r["steps_b"] == r["identical_steps"] > 0, (engine, r)
+    # the log knows what the engine did: a call whose last token was on its way when the client left counts as finished
+    gone = [sum(r["cancelled"] == "1" for r in rs) for rs in (again, rows)]
+    assert 0 < gone[0] <= gone[1]

@@ -375,6 +375,12 @@ class Coordinator:
                 if o.request_id.endswith("@p"):
                     # The prefill engine's one token goes back to the proxy, not
                     # the client; the client's tokens come from the decode engine.
+                    if o.finish_reason is not None and cid not in getattr(self.decode_router, "where", (cid,)):
+                        # Replay: no decode engine's log has the call. Its client left during this last prefill step,
+                        # which the prefill engine's log cannot say (the request had finished there).
+                        eng.ctx.deliver_sending.add(o.request_id)
+                        self._finish(cid, rec, eng, aborted=True)
+                        continue
                     if o.finish_reason is not None:
                         eng.ctx.output_ids.pop(o.request_id, None)
                         eng.ctx.recorded.discard(o.request_id)

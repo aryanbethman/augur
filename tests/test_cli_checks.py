@@ -92,7 +92,7 @@ def test_batch_limit_flags_win_over_the_defaults(tmp_path):
 def _kv_run(workload, *args):
     r = subprocess.run([sys.executable, "-m", "augur.cli", "--model", MODEL, "--workload", workload, "--num-entries", "1",
                         "--max-model-len", "8192", "--max-num-seqs", "128", "--max-num-batched-tokens", "2048",
-                        "--mem-util", "0.85", "--quiet", *args], capture_output=True, text=True,
+                        "--mem-util", "0.85", "--block-size", "16", "--quiet", *args], capture_output=True, text=True,
                        env=dict(os.environ, VLLM_LOGGING_LEVEL="WARNING"))
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout[r.stdout.index("{"):])["num_gpu_blocks"] * 16, r.stderr

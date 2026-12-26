@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -32,7 +33,10 @@ from augur.trace.workload import Call, Session, Workload
 
 
 class Client:
-    def __init__(self, url: str, model: str, workload: Workload, tokens_out: str | None):
+    def __init__(self, url: str, model: str, workload: Workload, tokens_out: str | None,
+                 max_concurrency: int | None = None, request_timeout_s: float | None = None):
+        self._slots = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+        self.request_timeout_ns = int(request_timeout_s * 1e9) if request_timeout_s else None
         self.url = url.rstrip("/") + "/v1/completions"
         self.model = model
         self.workload = workload
@@ -46,7 +50,13 @@ class Client:
     def _now(self) -> int:
         return time.monotonic_ns() - self._t0
 
-    async def _send(self, http: aiohttp.ClientSession, call: Call) -> None:
+    async def _send(self, http: aiohttp.ClientSession, call: Call) -> bool:
+        """Send the call once it has a slot, and record it. False if the client gave up on it."""
+        async with self._slots or contextlib.nullcontext():
+            await self._send_now(http, call)
+        return not (self.recorder.cancelled and self.recorder.cancelled[-1].call_id == call.call_id)
+
+    async def _send_now(self, http: aiohttp.ClientSession, call: Call) -> None:
         rec = CallRecord(num_id=self._ids, call_id=call.call_id, instance_id=0, model=self.model,
                          input_toks=len(call.prompt_ids), output_toks=call.output_toks,
                          arrival_ns=self._now(), session_id=call.session_id, index=call.index)
@@ -59,39 +69,51 @@ class Client:
         if call.priority:  # a server on the fcfs policy refuses any priority, so only send one that was set
             body["priority"] = call.priority
         generated: list[int] = []
+        limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
+        patience = asyncio.timeout(min(limits) / 1e9 if limits else None)
         try:
-            async with http.post(self.url, json=body) as resp:
-                if resp.status != 200:
-                    self.failed.append((call.call_id, f"HTTP {resp.status}: {(await resp.text())[:200]}"))
-                    return
-                async for raw in resp.content:
-                    line = raw.decode().strip()
-                    if not line.startswith("data: ") or line == "data: [DONE]":
-                        continue
-                    chunk = json.loads(line[6:])
-                    for choice in chunk.get("choices", []):
-                        ids = choice.get("token_ids") or []
-                        n = len(ids) if ids else (1 if choice.get("text") else 0)
-                        if n:
-                            if not rec.token_times and self.on_first_token:
-                                self.on_first_token(call)
-                            rec.token_times.extend([self._now()] * n)
-                            generated.extend(ids)
+            async with patience:  # leaving the block closes the connection, on which the server aborts the request
+                async with http.post(self.url, json=body) as resp:
+                    if resp.status != 200:
+                        self.failed.append((call.call_id, f"HTTP {resp.status}: {(await resp.text())[:200]}"))
+                        return
+                    async for raw in resp.content:
+                        line = raw.decode().strip()
+                        if not line.startswith("data: ") or line == "data: [DONE]":
+                            continue
+                        chunk = json.loads(line[6:])
+                        for choice in chunk.get("choices", []):
+                            ids = choice.get("token_ids") or []
+                            n = len(ids) if ids else (1 if choice.get("text") else 0)
+                            if n:
+                                if not rec.token_times and self.on_first_token:
+                                    self.on_first_token(call)
+                                rec.token_times.extend([self._now()] * n)
+                                generated.extend(ids)
         except (aiohttp.ClientError, TimeoutError, ConnectionError) as e:
-            self.failed.append((call.call_id, f"{type(e).__name__}: {e}"))
+            if not patience.expired():
+                self.failed.append((call.call_id, f"{type(e).__name__}: {e}"))
+                return
+            rec.end_ns, rec.cancelled = self._now(), True
+            self.recorder.cancelled.append(rec)
+            self._write_tokens(call, generated)
             return
         rec.end_ns = self._now()
         if len(rec.token_times) != call.output_toks and not (call.structured and 0 < len(rec.token_times) < call.output_toks):
             self.failed.append((call.call_id, f"{len(rec.token_times)} of {call.output_toks} tokens"))
             return
         self.recorder.done.append(rec)
+        self._write_tokens(call, generated)
+
+    def _write_tokens(self, call: Call, generated: list[int]) -> None:
         if self._tok_f:
             self._tok_f.write(json.dumps({"call_id": call.call_id, "output_tok_ids": generated}) + "\n")
 
     async def _session(self, http, s: Session) -> None:
         while s.next_index < len(s.sub_requests):
             call = self.workload.next_call(s, self._now())
-            await self._send(http, call)
+            if not await self._send(http, call):
+                return  # its user is gone
             if s.next_index < len(s.sub_requests) and call.tool_wait_ns:
                 await asyncio.sleep(call.tool_wait_ns / 1e9)
 
@@ -123,11 +145,15 @@ def main(argv=None) -> int:
     p.add_argument("--tokens-out", default=None, help="generated token ids per call (JSONL)")
     p.add_argument("--filler-vocab", type=int, default=150000,
                    help="unrecorded prompt tokens get in-vocabulary ids below this (default suits Qwen3)")
+    p.add_argument("--max-concurrency", type=int, default=None, help="as augur's: calls sent and unanswered at most")
+    p.add_argument("--request-timeout-s", type=float, default=None,
+                   help="as augur's: close the connection of a call unanswered for this long (a call's own "
+                        "cancel_after_ns counts too)")
     a = p.parse_args(argv)
     ensure_parent_dir(a.output)
     ensure_parent_dir(a.tokens_out)
     client = Client(a.url, a.model, Workload(a.workload, max_entries=a.num_entries, filler_vocab=a.filler_vocab),
-                    a.tokens_out)
+                    a.tokens_out, a.max_concurrency, a.request_timeout_s)
     rec = asyncio.run(client.run())
     rec.write_csv(a.output)
     summary = rec.summary()
