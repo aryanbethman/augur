@@ -29,8 +29,8 @@ def test_augur_bench_is_a_command():
     assert "cannot load the tokenizer" in r.stderr and "--workload" not in r.stderr
 
 
-def test_bench_refuses_max_concurrency_it_cannot_model():
-    r = bench_cli("--max-concurrency", "8")
+def test_bench_refuses_a_cap_of_zero():
+    r = bench_cli("--max-concurrency", "0")
     assert r.returncode == 2
     assert "--max-concurrency" in r.stderr and "Traceback" not in r.stderr
 

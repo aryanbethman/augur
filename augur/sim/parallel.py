@@ -23,6 +23,10 @@ Why the order is the same. Engines meet only through the router and through sess
   "load": only waiting + running requests, which change only when a call finishes (``_Shard.bound(finish=True)``
   says the earliest that can happen), so the workers report their loads and main routes every arrival up to then.
 
+A call its client gives up on (cancel_after_ns, --request-timeout-s) is aborted by its worker, which knows when from the
+call itself; the end reaches main as a landing does. A client cap (--max-concurrency) makes main act on every
+completion, as a router counting calls in flight does.
+
 An engine at an arrival's instant is seen as the single-process loop sees it: its events before that instant are
 done, those at it are not (arrivals come first within an instant).
 """
@@ -35,6 +39,7 @@ import itertools
 import multiprocessing as mp
 import time
 import traceback
+from array import array
 from types import SimpleNamespace
 from collections import defaultdict
 
@@ -115,9 +120,12 @@ class _Shard(Coordinator):
     """The coordinator's loop over some of the engines. Calls arrive as "wadmit" events from main; a step landing is
     queued in ``landings`` as (time, phase, push time, engine, KV events, first tokens, finished calls) for main."""
 
-    def __init__(self, engines, delivery_ns: int, kv: bool) -> None:
+    def __init__(self, engines, delivery_ns: int, kv: bool, front_ns: int = 0) -> None:
         self._tap = _Tap(kv)
         super().__init__(engines, self._tap, _NoWorkload(), delivery_latency_ns=delivery_ns)
+        self.front_ns = front_ns  # the client's disconnect takes this long to reach the engine
+        self._gone: set[str] = set()  # calls given up before they reached their engine
+        self._abort_at: dict[str, int] = {}  # call id -> when its abort reaches the engine, until it ends
         self._seq = itertools.count(1)  # 0 marks the landings the loop applies inline
         self.by_id = {e.engine_id: e for e in engines}
         self.queued = dict.fromkeys(self.by_id, 0)  # calls in the queue not yet in their engine
@@ -134,7 +142,9 @@ class _Shard(Coordinator):
         if until >= INF or not (calls or finish and self._q):
             return INF
         land = {}
-        best = INF
+        # a call can also end by its client giving up: main hears of it at the abort, with no delivery on top
+        best = min((t if finish else t - self.delivery_latency_ns for cid, t in self._abort_at.items()
+                    if finish or cid in self.w), default=INF)
         for ev in self._q:
             if ev.kind in ("step_done", "dpa_done"):
                 eid = ev.payload[0].engine_id
@@ -160,16 +170,48 @@ class _Shard(Coordinator):
             self._pushed_at[payload[0].engine_id, t] = self.now
         super()._push(t, prio, kind, payload)
 
+    def ship(self, t: int, eng, call, w) -> None:
+        """A call main routed here, reaching its engine at ``t``. Called by: _serve."""
+        self.queued[eng.engine_id] += 1
+        if w is not None:
+            self.w[call.call_id] = (w, eng)
+        if call.cancel_ns is not None:
+            self._abort_at[call.call_id] = call.cancel_ns + self.front_ns
+            self._push(call.cancel_ns + self.front_ns, ARRIVAL, "wabort", (eng, call))
+        self._push(t, ARRIVAL, "wadmit", (eng, call))
+
     def _on_arrival(self, ev) -> None:
+        if ev.kind == "wabort":
+            eng, call = ev.payload
+            cid = call.call_id
+            if cid not in self._abort_at:
+                return  # finished before
+            self._done = []
+            if cid in self._records:
+                self._on_abort(cid)
+            else:  # still in the API server: its engine never sees it
+                self._gone.add(cid)
+                self._ended(cid)
+                self._done.append((cid, None, 0, 0, array("q"), True))
+            self.landings.append((ev.t, 0, 0, eng.engine_id, None, [], self._done))
+            return
         if ev.kind != "wadmit":
             return super()._on_arrival(ev)
         eng, call = ev.payload
         self.queued[eng.engine_id] -= 1
+        if call.call_id in self._gone:
+            self._gone.remove(call.call_id)
+            return
         self._records[call.call_id] = CallRecord(num_id=0, call_id=call.call_id, instance_id=eng.engine_id,
                                                  model=eng.spec.model_name, input_toks=len(call.prompt_ids),
                                                  output_toks=call.output_toks, arrival_ns=0)
         self._calls[call.call_id] = call
+        self._call_engine[call.call_id] = eng
         self._admit(eng, call)
+
+    def _ended(self, call_id: str) -> None:
+        self.w.pop(call_id, None)
+        self._abort_at.pop(call_id, None)
 
     def _on_step_done(self, ev) -> None:
         eid = ev.payload[0].engine_id
@@ -181,29 +223,29 @@ class _Shard(Coordinator):
         if self._tap.events or self._tap.firsts or self._done:
             self.landings.append((*key, self._tap.events, self._tap.firsts, self._done))
 
-    def _finish(self, call_id, rec, eng) -> None:
+    def _finish(self, call_id, rec, eng, aborted: bool = False) -> None:
+        call = self._calls[call_id]
+        cut = aborted or call.cancel_ns is not None and self.now + self.delivery_latency_ns > call.cancel_ns
         self._done.append((call_id, rec.first_sched_ns, rec.cached_tokens, rec.num_preemptions,
-                           pack_times(rec.token_times)))  # packed here: smaller to ship, and main need not
-        del self._calls[call_id], self._records[call_id]
-        self.w.pop(call_id, None)
+                           # packed here: smaller to ship, and main need not (it cuts a cancelled call's, so not those)
+                           rec.token_times if cut else pack_times(rec.token_times), aborted))
+        del self._calls[call_id], self._records[call_id], self._call_engine[call_id]
+        self._ended(call_id)
         eng.ctx.output_ids.pop(call_id, None)
         eng.ctx.recorded.discard(call_id)
 
 
-def _serve(conn, build, ids, delivery_ns: int, kv: bool) -> None:
+def _serve(conn, build, ids, delivery_ns: int, kv: bool, front_ns: int) -> None:
     try:
         engines = build(ids)
-        shard = _Shard(engines, delivery_ns, kv)
+        shard = _Shard(engines, delivery_ns, kv, front_ns)
         install_step_log_clock(shard)
         while True:
             msg = conn.recv()
             if msg[0] == "adv":
                 _, until, admits, needs = msg
                 for t, eid, call, w in admits:
-                    shard.queued[eid] += 1
-                    if w is not None:
-                        shard.w[call.call_id] = (w, shard.by_id[eid])
-                    shard._push(t, ARRIVAL, "wadmit", (shard.by_id[eid], call))
+                    shard.ship(t, shard.by_id[eid], call, w)
                 shard._drain(None if until >= INF else until)
                 landings, shard.landings = shard.landings, []
                 loads = needs in ("engines", "load")
@@ -255,6 +297,8 @@ class ParallelCoordinator(Coordinator):
             e.load = lambda e=e: self._load[e.engine_id] + e.admitting + self._unsent[e.engine_id]
 
     def _push(self, t, prio, kind, payload) -> None:
+        if kind == "abort":
+            return  # its worker aborts it (_Shard.ship)
         if kind == "admit":
             # A call reaching its engine after the front end: ship it with its time now, so workers can run past the
             # routing horizon by the front end's delay and need no stop at the admit. A router reading engine state
@@ -271,8 +315,12 @@ class ParallelCoordinator(Coordinator):
 
     def _note_unsent(self, eng, call, t) -> None:
         if self.needs == "load":
-            self._unsent_fin = min(self._unsent_fin, t + step_floor(eng, _least_toks(call), 1))
+            self._unsent_fin = min(self._unsent_fin, t + step_floor(eng, _least_toks(call), 1), self._abort_ns(call))
             self._limit = min(self._limit, self._unsent_fin + 1)  # arrivals up to that instant see this load
+
+    def _abort_ns(self, call) -> int:
+        """When the engine hears that the call's client gave up; INF for one that waits forever."""
+        return INF if call.cancel_ns is None else call.cancel_ns + self.frontend_latency_ns
 
     def _admit(self, eng, call) -> None:
         self._note_unsent(eng, call, self.now)
@@ -283,7 +331,7 @@ class ParallelCoordinator(Coordinator):
     def _successor_wait(self, call) -> int | None:
         """How long after this call finishes (plus delivery) main can next act because of it: at once for a router
         counting calls in flight, the tool wait for a session's next call, never for the rest."""
-        if self.needs == "completions":
+        if self.needs == "completions" or self.max_concurrency:
             return 0
         s = self._sessions.get(call.session_id)
         return call.tool_wait_ns if s is not None and s.next_index < len(s.sub_requests) else None
@@ -293,6 +341,9 @@ class ParallelCoordinator(Coordinator):
         if w is not None:
             delay = self.frontend_latency_ns + int(self.frontend_ns_per_token * len(call.prompt_ids))
             b = self.now + delay + step_floor(self.engines[0], _least_toks(call)) + w
+            limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
+            if limits:
+                b = min(b, self.now + min(limits) + self.frontend_latency_ns - self.delivery_latency_ns)
             self._wcall[call.call_id] = w
             self._unsent_b = min(self._unsent_b, b)
             self._limit = min(self._limit, b + self.delivery_latency_ns)
@@ -304,10 +355,10 @@ class ParallelCoordinator(Coordinator):
             self._sessions_in_flight += 1
         super()._release(call, exact)
 
-    def _finish(self, call_id, rec, eng) -> None:
+    def _finish(self, call_id, rec, eng, aborted: bool = False) -> None:
         if self._calls[call_id].session_id is not None:
             self._sessions_in_flight -= 1
-        super()._finish(call_id, rec, eng)
+        super()._finish(call_id, rec, eng, aborted)
 
     def _apply_main_events(self, before: int) -> None:
         while self._q and self._q[0].t < min(before, self._limit):
@@ -350,11 +401,11 @@ class ParallelCoordinator(Coordinator):
                 self.router.observe(eid, events)
             for cid in firsts:
                 self.router.first_token(self._calls[cid], t)
-            for cid, first_sched, cached, preempted, times in done:
+            for cid, first_sched, cached, preempted, times, aborted in done:
                 rec = self._records[cid]
                 rec.first_sched_ns, rec.cached_tokens, rec.num_preemptions = first_sched, cached, preempted
                 rec.token_times = times
-                self._finish(cid, rec, self._call_engine[cid])
+                self._finish(cid, rec, self._call_engine[cid], aborted)
 
     def _bound(self) -> int:
         """Before this, nothing a call still out there does can reach the router or the queue."""
@@ -370,6 +421,8 @@ class ParallelCoordinator(Coordinator):
 
     def _loop(self) -> None:
         delivery = self.delivery_latency_ns
+        if self.max_concurrency and not delivery:
+            raise ValueError("--workers > 1 with --max-concurrency needs --delivery-latency-ms > 0")
         if self.needs == "completions" and not delivery:
             # shortcut: a router counting calls in flight needs a delivery latency to know how far it may run ahead.
             raise ValueError(f"--workers > 1 with --router {type(self.router).__name__} needs --delivery-latency-ms > 0")
@@ -377,7 +430,7 @@ class ParallelCoordinator(Coordinator):
         while True:
             # Without sessions and with a router that reads nothing back, no answer changes what main does next until
             # the end: main routes the next window while the workers run this one.
-            lazy = self.needs == "none" and not self._sessions_in_flight
+            lazy = self.needs == "none" and not self._sessions_in_flight and not self.max_concurrency
             if self._pending and not lazy:
                 self._collect()
             main_next = self._q[0].t if self._q else INF
@@ -418,7 +471,7 @@ class ParallelCoordinator(Coordinator):
         for i in range(self.workers):
             mine = [e.engine_id for e in self.engines if self._owner[e.engine_id] == i]
             parent, child = ctx.Pipe()
-            p = ctx.Process(target=_serve, args=(child, self._build, mine, self.delivery_latency_ns, kv), daemon=True)
+            p = ctx.Process(target=_serve, args=(child, self._build, mine, self.delivery_latency_ns, kv, self.frontend_latency_ns), daemon=True)
             p.start()
             child.close()
             self._conns.append(parent)

@@ -93,6 +93,7 @@ class CallRecord:
     cached_tokens: int = 0
     num_preemptions: int = 0
     prefill_done_ns: int | None = None  # PD: when the prefill engine finished
+    cancelled: bool = False  # the client gave up at end_ns; token_times holds what it had received by then
 
     @property
     def ttft(self) -> int:
@@ -116,18 +117,22 @@ class CallRecord:
 class Recorder:
     def __init__(self) -> None:
         self.done: list[CallRecord] = _Done()
+        self.cancelled: list[CallRecord] = _Done()  # calls their client gave up on: in the CSV, not in the latency metrics
 
     def write_csv(self, path: str) -> None:
         with open(path, 'w', newline='') as f:
             w = csv.writer(f)
-            w.writerow(FORK_COLUMNS + EXTRA_COLUMNS)
-            for r in sorted(self.done, key=lambda r: r.num_id):
+            mark = bool(self.cancelled)  # the extra column only when some call was cancelled
+            w.writerow(FORK_COLUMNS + EXTRA_COLUMNS + (['cancelled'] if mark else []))
+            for r in sorted(self.done + self.cancelled, key=lambda r: r.num_id):
+                served = len(r.token_times) > 0
                 w.writerow([r.instance_id, r.num_id, r.model, r.input_toks, len(r.token_times), r.arrival_ns,
                             r.end_ns, r.latency,
                             (r.first_sched_ns - r.arrival_ns) if r.first_sched_ns is not None else -1,
-                            r.ttft, r.tpot, r.itl,
+                            r.ttft if served else -1, r.tpot if served else 0, r.itl,
                             r.session_id or '', r.index, r.cached_tokens, r.num_preemptions,
-                            r.prefill_done_ns if r.prefill_done_ns is not None else ''])
+                            r.prefill_done_ns if r.prefill_done_ns is not None else '']
+                           + ([int(r.cancelled)] if mark else []))
 
     def _itl_ms(self) -> np.ndarray:
         """Every call's inter-token gaps in ms, in call order, filled in place: a Python list of them held 40 B a token
@@ -145,8 +150,11 @@ class Recorder:
         return out if len(out) else np.zeros(1)
 
     def summary(self) -> dict:
+        gone = {"cancelled": {"calls": len(self.cancelled),
+                              "before_first_token": sum(1 for r in self.cancelled if not len(r.token_times)),
+                              "output_tokens": sum(len(r.token_times) for r in self.cancelled)}} if self.cancelled else {}
         if not self.done:
-            return {"calls": 0}
+            return {"calls": 0, **gone}
         ttft = np.array([r.ttft for r in self.done]) / 1e6
         tpot = np.array([r.tpot for r in self.done]) / 1e6
         itl = self._itl_ms()
@@ -166,4 +174,5 @@ class Recorder:
             "output_tok_per_s": out_tokens / span_s,
             "prefix_hit_rate": cached / max(in_tokens, 1),
             "preemptions": sum(r.num_preemptions for r in self.done),
+            **gone,
         }

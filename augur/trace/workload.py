@@ -19,6 +19,8 @@ Every line is either a flat request or an agentic session (it has
   it, e.g. ``{"json": {...schema...}}``, ``{"regex": ...}``, ``{"choice": [...]}`` or ``{"grammar": ...}``. The call
   then ends at the grammar's stop token as in vLLM, so ``output_toks`` is its ``max_tokens`` (a bound), and recorded
   outputs may be shorter than it.
+* ``cancel_after_ns`` (optional): the client gives up on the call this long after sending it (it closed the page, or
+  timed out). vLLM aborts the request as on a real disconnect; a session ends with the call it gave up on.
 
 The file is streamed: sessions are read in arrival order, and a session's
 calls are kept only until the session ends.
@@ -55,6 +57,9 @@ class Call:
     priority: int = 0  # vLLM request priority (only --scheduling-policy priority looks at it)
     recorded: bool = False  # output_ids are all recorded ids (none is filler): speculation can verify against them
     arrival_time: float | None = None  # replay only: the logged Request.arrival_time (real vLLM stamps the wall clock)
+    cancel_after_ns: int | None = None  # the client gives up this long after sending the call
+    cancel_ns: int | None = None  # when it gives up, once sent (cancel_after_ns, --request-timeout-s)
+    abort_ns: int | None = None  # replay only: when the logged engine aborted the call
     structured: dict | None = None  # vLLM StructuredOutputsParams kwargs (json | regex | choice | grammar | json_object | structural_tag)
 
 
@@ -283,6 +288,9 @@ class Workload:
         structured = d.get("structured_outputs")
         if structured is not None and not isinstance(structured, dict):
             raise ValueError(f"{call_id}: structured_outputs must be an object like {{\"json\": {{...}}}}, got {structured!r}")
+        cancel = d.get("cancel_after_ns")
+        if cancel is not None and int(cancel) <= 0:
+            raise ValueError(f"{call_id}: cancel_after_ns must be positive, got {cancel!r}")
         recorded = n_out > 0 and (len(rec_out) == n_out or bool(structured and rec_out))
         if not rec_out and n_out:
             rec_out = self._filler.lazy(n_out, call_id + "/out")
@@ -291,7 +299,7 @@ class Workload:
         return Call(call_id=call_id, session_id=session_id, index=index, arrival_ns=arrival_ns,
                     prompt_ids=rec_in, output_toks=n_out, output_ids=rec_out, recorded=recorded,
                     tool_wait_ns=int(d.get("tool_duration_ns", 0) or 0), priority=int(d.get("priority", 0) or 0),
-                    structured=structured)
+                    structured=structured, cancel_after_ns=None if cancel is None else int(cancel))
 
     def next_call(self, s: Session, arrival_ns: int) -> Call:
         i = s.next_index

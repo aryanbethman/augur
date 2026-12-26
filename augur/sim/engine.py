@@ -353,6 +353,13 @@ class SimEngine:
         r, wave = self.core.preprocess_add_request(req)
         self.core.add_request(r, wave)
 
+    def abort(self, request_id: str) -> None:
+        """The client of this request is gone: vLLM's own abort (EngineCore.abort_requests, the ABORT message of a real
+        server). Called by: Coordinator._on_abort."""
+        self.core.abort_requests([request_id])
+        self.ctx.output_ids.pop(request_id, None)
+        self.ctx.recorded.discard(request_id)
+
     def step(self):
         _stepping[0] = self
         t0 = time.perf_counter()

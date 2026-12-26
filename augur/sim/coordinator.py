@@ -112,8 +112,16 @@ class Coordinator:
     def __init__(self, engines: list[SimEngine], router: Router, workload: Workload,
                  lss_idle_quantum_ns: int = 0, decode_router: Router | None = None,
                  pd_link: PDLink | None = None, frontend_latency_ns: int = 0, delivery_latency_ns: int = 0,
-                 frontend_ns_per_token: float = 0.0, topology=None):
+                 frontend_ns_per_token: float = 0.0, topology=None, max_concurrency: int | None = None,
+                 request_timeout_ns: int | None = None):
         self.engines = engines
+        # The client's side: at most max_concurrency calls sent and unanswered (the rest wait, first come first served),
+        # and a call unanswered for request_timeout_ns is given up.
+        self.max_concurrency = max_concurrency
+        self.request_timeout_ns = request_timeout_ns
+        self._open: set[str] = set()  # calls holding one of the client's slots
+        self._client_queue: deque = deque()  # (when it wanted to send, call), waiting for a slot
+        self.client_waits_ns: list[int] = []  # with a cap: each sent call's wait for its slot
         # --contention on (augur.sim.fabric): every transfer is a flow through shared resources.
         self.topology = topology
         self.fabric = topology.fabric if topology is not None else None
@@ -211,6 +219,62 @@ class Coordinator:
         eid = router.route(call, engines, self.now)
         return next(e for e in engines if e.engine_id == eid)
 
+    def _send(self, call: Call, exact: bool = True) -> None:
+        """The client sends the call, once it has a slot for it (--max-concurrency). Called by: _on_arrival."""
+        if self.max_concurrency:
+            if len(self._open) >= self.max_concurrency:
+                self._client_queue.append((self.now, call))
+                return
+            self._open.add(call.call_id)
+            self.client_waits_ns.append(0)
+        self._release(call, exact)
+
+    def _on_slot(self, call_id: str) -> None:
+        """The client is done with a call (answered or given up): the next waiting one goes out. A call can end twice
+        (answered, then its timeout passes); only the first frees the slot. Called by: _on_arrival."""
+        if call_id not in self._open:
+            return
+        self._open.remove(call_id)
+        if self._client_queue:
+            since, call = self._client_queue.popleft()
+            self._open.add(call.call_id)
+            self.client_waits_ns.append(self.now - since)
+            self._release(call)
+
+    def _arm_cancel(self, call: Call) -> None:
+        """Queue the moment the client gives up on a call it has just sent, if it ever does: its slot is free then,
+        and the engine hears of it once the API server has seen the disconnect. Called by: _release."""
+        if call.abort_ns is not None:  # replay: the logged engine's abort, whatever the client did
+            self._push(max(call.abort_ns, self.now), ARRIVAL, "abort", call.call_id)
+            return
+        limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
+        if not limits:
+            return
+        call.cancel_ns = self.now + min(limits)
+        if self.max_concurrency:
+            self._push(call.cancel_ns, ARRIVAL, "slot", call.call_id)
+        self._push(call.cancel_ns + self.frontend_latency_ns, ARRIVAL, "abort", call.call_id)
+
+    def _on_abort(self, call_id: str) -> None:
+        """The disconnect reaches the engine: vLLM aborts the request, wherever it is (still in the API server, waiting,
+        running, pulling KV). A real engine core handles an abort that comes in during a step right after it, before the
+        step's outputs; here the outputs are already applied at the step's start, and as nothing is scheduled in between
+        the scheduler ends up in the same state. Called by: _on_arrival."""
+        rec = self._records.get(call_id)
+        if rec is None:
+            return  # answered before the client gave up
+        eng = self._call_engine[call_id]
+        rid = self._engine_request_id(call_id, eng)
+        if rid in eng.core.scheduler.requests:
+            eng.abort(rid)
+        self._finish(call_id, rec, eng, aborted=True)
+
+    def _engine_request_id(self, call_id: str, eng: SimEngine) -> str:
+        """The id under which ``eng`` knows the call. Called by: _on_abort, _finish."""
+        if self.pd:
+            return call_id + ("@p" if eng.spec.kv_role == "kv_producer" else "@d")
+        return self.request_ids.get(call_id, call_id)
+
     def _release(self, call: Call, exact: bool = True) -> None:
         eng = self._pick(self.router, call, self.entry_engines)
         if exact and not eng.busy:
@@ -224,6 +288,7 @@ class Coordinator:
         self._records[call.call_id] = rec
         self._calls[call.call_id] = call
         self._call_engine[call.call_id] = eng
+        self._arm_cancel(call)
         delay = self.frontend_latency_ns + int(self.frontend_ns_per_token * len(call.prompt_ids))
         if delay:
             # The API server's work before the engine sees the request (HTTP,
@@ -255,22 +320,27 @@ class Coordinator:
             self._pull_entry()
             if isinstance(p, Session):
                 self._sessions[p.session_id] = p
-                self._release(self.workload.next_call(p, self.now))
+                self._send(self.workload.next_call(p, self.now))
             else:
-                self._release(p)
+                self._send(p)
         elif ev.kind == "session_call":
             s = self._sessions[p]
-            self._release(self.workload.next_call(s, self.now), exact=False)
+            self._send(self.workload.next_call(s, self.now), exact=False)
+        elif ev.kind == "slot":
+            self._on_slot(p)
+        elif ev.kind == "abort":
+            self._on_abort(p)
         elif ev.kind == "wake":
             p.wake_at = None
         elif ev.kind == "poll":
             p.xfer_wake_at = None
         elif ev.kind == "admit":
             p[0].admitting -= 1
-            self._admit(*p)
+            if p[1].call_id in self._records:  # else the client gave up while the API server had it
+                self._admit(*p)
         elif ev.kind == "decode_dispatch":
             cid, params = p
-            call = self._calls[cid]
+            call = self._calls[cid]  # an abort is an ARRIVAL: none can come between the prefill's landing and this
             d = self._pick(self.decode_router, call, self.decode_engines)
             self._call_engine[cid] = d
             self._records[cid].instance_id = d.engine_id
@@ -278,7 +348,8 @@ class Coordinator:
 
     def _on_transfer_done(self, ev: _Event) -> None:
         d, d_rid, p, p_rid = ev.payload
-        d.ctx.deliver_recving.add(d_rid)
+        if d_rid in d.core.scheduler.requests:  # else aborted before it asked for blocks: only the prefill side hears
+            d.ctx.deliver_recving.add(d_rid)
         if p is not None and p_rid is not None:
             p.ctx.deliver_sending.add(p_rid)
 
@@ -294,7 +365,13 @@ class Coordinator:
         for eco in outputs.values():
             for o in eco.outputs:
                 cid = self._cid(o.request_id)
-                rec = self._records[cid]
+                rec = self._records.get(cid)
+                if rec is None:
+                    # Cancelled while this step ran. A prefill that finished in it holds its blocks for a decode engine
+                    # that will never pull them (a real engine core aborts it before the step's outputs): let them go.
+                    if o.finish_reason is not None and o.kv_transfer_params:
+                        eng.ctx.deliver_sending.add(o.request_id)
+                    continue
                 if o.request_id.endswith("@p"):
                     # The prefill engine's one token goes back to the proxy, not
                     # the client; the client's tokens come from the decode engine.
@@ -318,22 +395,35 @@ class Coordinator:
             # call released at this same instant (matters only for the quantum).
             eng.idle_since = self.now
 
-    def _finish(self, call_id: str, rec: CallRecord, eng: SimEngine) -> None:
+    def _finish(self, call_id: str, rec: CallRecord, eng: SimEngine, aborted: bool = False) -> None:
+        """The call is over: answered, or ``aborted`` (now is when the engine heard its client had gone). A client that
+        gave up while the last token was on its way to it never saw the end either."""
         # The client has the last token, and acts on it, delivery_latency_ns after the engine emits it.
-        done_ns = self.now + self.delivery_latency_ns
-        rec.end_ns = done_ns
-        self.recorder.done.append(rec)
+        done_ns = self.now + (0 if aborted else self.delivery_latency_ns)
         call = self._calls.pop(call_id)
+        rec.cancelled = aborted or (call.cancel_ns is not None and done_ns > call.cancel_ns)
+        if rec.cancelled:
+            rec.end_ns = self.now if call.cancel_ns is None else call.cancel_ns  # a replay knows only the engine's side
+            while len(rec.token_times) and rec.token_times[-1] > rec.end_ns:
+                rec.token_times.pop()
+            self.recorder.cancelled.append(rec)
+        else:
+            rec.end_ns = done_ns
+            self.recorder.done.append(rec)
         if call.structured is not None:  # it ended at its grammar's stop token or max_tokens
             rec.output_toks = len(rec.token_times)
-        (self.decode_router if self.pd else self.router).release(call, done_ns)
+        (self.decode_router if self.pd and eng.spec.kv_role == "kv_consumer" else self.router).release(call, done_ns)
         del self._records[call_id]
         self._call_engine.pop(call_id, None)
-        rid = self.request_ids.get(call_id, call_id)
+        rid = self._engine_request_id(call_id, eng)
         self._call_of_rid.pop(rid, None)
-        eng.ctx.output_ids.pop(call_id + "@d" if self.pd else rid, None)
-        eng.ctx.recorded.discard(call_id + "@d" if self.pd else rid)
-        if call.session_id is not None:
+        eng.ctx.output_ids.pop(rid, None)
+        eng.ctx.recorded.discard(rid)
+        if self.max_concurrency and not rec.cancelled:
+            self._push(done_ns, ARRIVAL if self.delivery_latency_ns else CAUSED_ARRIVAL, "slot", call_id)
+        if call.session_id is not None and rec.cancelled:
+            del self._sessions[call.session_id]  # its user is gone
+        elif call.session_id is not None:
             s = self._sessions[call.session_id]
             if s.next_index < len(s.sub_requests):
                 prio = CAUSED_ARRIVAL if call.tool_wait_ns + self.delivery_latency_ns == 0 else ARRIVAL

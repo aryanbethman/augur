@@ -410,6 +410,12 @@ def _parser() -> argparse.ArgumentParser:
                         "tier, then loaded to the GPU. Capacity in GiB, bandwidth in GB/s each way, latency per "
                         "transfer. 'cxl:64' alone takes 60 GB/s and 250 ns from LLMServingSim's cxl_mem. "
                         "Repeat for more tiers (in order); needs --kv-offload-gib")
+    p.add_argument("--max-concurrency", type=int, default=None,
+                   help="the client has at most this many calls sent and unanswered; the others wait for a slot, first "
+                        "come first served, and their times count from when they are sent (as in vllm bench serve)")
+    p.add_argument("--request-timeout-s", type=float, default=None,
+                   help="the client gives up on a call this long after sending it, and vLLM aborts it; a session ends "
+                        "there. A call's own cancel_after_ns in the workload counts too, whichever comes first")
     p.add_argument("--output", default=None, help="request CSV (fork format)")
     p.add_argument("--step-log", default=None, help="per-step CSV: start, duration, batch shape")
     p.add_argument("--lss-loop-compat", action="store_true",
@@ -541,6 +547,9 @@ def _summary(a, rec, coord, engines, cost, topology, kv_bytes) -> dict:
     if coord.dp_group:
         summary["dp_rounds"] = coord.dp_rounds
         summary["dp_dummy_forwards"] = coord.dp_dummy_forwards
+    if coord.client_waits_ns:
+        w = coord.client_waits_ns
+        summary["client_queue_ms"] = {"mean": round(sum(w) / len(w) / 1e6, 3), "max": round(max(w) / 1e6, 3)}
     summary["async_scheduling"] = engines[0].spec.async_scheduling
     jobs = [x for e in engines if e.ctx.offload is not None for x in e.ctx.offload.job_ns]
     if jobs:
@@ -596,6 +605,16 @@ def main(argv: list[str] | None = None) -> int:
             if used:
                 print(f"augur: --structured-outputs does not support {flag} yet", file=sys.stderr)
                 return 2
+    if a.max_concurrency is not None and a.max_concurrency <= 0:
+        print("augur: --max-concurrency must be positive", file=sys.stderr)
+        return 2
+    if a.request_timeout_s is not None and a.request_timeout_s <= 0:
+        print("augur: --request-timeout-s must be positive", file=sys.stderr)
+        return 2
+    if (a.max_concurrency or a.request_timeout_s) and (a.replay_durations or a.replay_arrivals):
+        print("augur: a replay takes arrivals and aborts from the log: no --max-concurrency or --request-timeout-s",
+              file=sys.stderr)
+        return 2
     if a.workers > 1:
         from augur.sim.parallel import unsupported
         if why := unsupported(a):
@@ -827,7 +846,9 @@ def main(argv: list[str] | None = None) -> int:
                         pd_link=PDLink(bw_gbps=a.pd_link_bw, latency_ns=a.pd_link_latency_ns, contention=a.pd_contention),
                         frontend_latency_ns=0 if replaying else int(a.frontend_latency_ms * 1e6),
                         frontend_ns_per_token=0.0 if replaying else a.frontend_us_per_token * 1e3,
-                        delivery_latency_ns=0 if replaying else int(a.delivery_latency_ms * 1e6))
+                        delivery_latency_ns=0 if replaying else int(a.delivery_latency_ms * 1e6),
+                        max_concurrency=a.max_concurrency,
+                        request_timeout_ns=None if a.request_timeout_s is None else int(a.request_timeout_s * 1e9))
     if a.replay_durations and not (a.prefill_engines or a.decode_engines):
         # the logged engines' request ids (see Coordinator.request_ids); every engine's log when there are several
         coord.request_ids = {c: r for rc in (replay_costs or [cost]) for c, r in rc.rids.items()}
