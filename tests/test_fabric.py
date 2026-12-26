@@ -342,7 +342,7 @@ def test_topology_default_paths_and_packing():
 
 @pytest.mark.parametrize("mode", ["--no-async-scheduling", "--async-scheduling"])
 def test_own_log_replay_is_exact_with_contention_on_round_robin_offload(tmp_path, sessions, mode):
-    from test_multi_replay import assert_replays_exactly
+    from tests.test_multi_replay import assert_replays_exactly
     assert_replays_exactly(tmp_path, sessions, mode, "--engines", "2", "--router", "round-robin",
                            "--kv-offload-gib", "1", "--kv-offload-gbps", "25", "--contention", "on",
                            "--host-mem-gbps", "30")
@@ -350,7 +350,7 @@ def test_own_log_replay_is_exact_with_contention_on_round_robin_offload(tmp_path
 
 @pytest.mark.parametrize("mode", ["--no-async-scheduling", "--async-scheduling"])
 def test_own_log_replay_is_exact_with_contention_on_pd_offload(tmp_path, sessions, mode):
-    from test_multi_replay import assert_replays_exactly
+    from tests.test_multi_replay import assert_replays_exactly
     assert_replays_exactly(tmp_path, sessions, mode, "--prefill-engines", "2", "--decode-engines", "2",
                            "--router", "round-robin",
                            "--kv-offload-gib", "1", "--kv-offload-gbps", "25", "--contention", "on",

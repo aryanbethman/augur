@@ -21,7 +21,7 @@ from augur.sim.router import make_router
 from augur.trace.workload import Workload
 from augur.verify.replay import (ReplayCost, ReplayRouter, ReplayWorkload, compare, compare_runs, main,
                                  resolve_logs)
-from test_pd_dp import MOE_CONFIG, MOE_MODEL, RoundCost
+from tests.test_pd_dp import MOE_CONFIG, MOE_MODEL, RoundCost
 
 MODEL = "Qwen/Qwen3-1.7B"
 BASE = ["--model", MODEL, "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16",

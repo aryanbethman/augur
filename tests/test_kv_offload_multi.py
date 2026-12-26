@@ -19,7 +19,7 @@ from augur.sim.models import model_dir
 from augur.sim.offload import OffloadLink
 from augur.sim.router import KvAware, make_router
 from augur.trace.workload import Call, Workload
-from test_pd_dp import MOE_CONFIG, MOE_MODEL, RoundCost
+from tests.test_pd_dp import MOE_CONFIG, MOE_MODEL, RoundCost
 
 MODEL = "Qwen/Qwen3-1.7B"
 BLOCK = 16
