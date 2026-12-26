@@ -229,7 +229,7 @@ class SimWorker:
     def _offload_output(self, meta, forward_ready: int, cpu_ns: int, gpu_ns: int | None,
                         kvo: KVConnectorOutput | None, slot: int | None) -> KVConnectorOutput | None:
         """Post-forward offload hooks: loads queue behind this forward, then the
-        worker polls (as vLLM, right after launching the forward). kvo is what
+        worker polls (as vLLM: right after launching the forward, since 0.36 until the step ends). kvo is what
         the NIXL side already reports this step (PD + offload), merged with
         the offload worker's report; slot is the offload connector's place in a
         MultiConnector's metadata (None when it is the only connector).
@@ -240,8 +240,12 @@ class SimWorker:
         else:
             launch = max(ctx.now_ns + cpu_ns, ctx.gpu_free_ns) if gpu_ns else max(forward_ready, ctx.gpu_free_ns)
             forward_end = launch + gpu_ns
-        finished_recving, worker_meta = ctx.offload.post_forward(meta, forward_end_ns=forward_end,
-                                                                 poll_ns=forward_ready)
+        poll = forward_ready
+        if gpu_ns and ctx.offload.polls_at_step_end:
+            # Sync: the next step's launch polls at the instant this one ends; that instant is the next step's.
+            # (forward_end already holds the step's waits; forward_ready is later still in a replay, whose log has them.)
+            poll = forward_end if ctx.async_cpu else forward_end - 1
+        finished_recving, worker_meta = ctx.offload.post_forward(meta, forward_end_ns=forward_end, poll_ns=poll)
         ctx.last_delivered = ctx.last_delivered or bool(finished_recving)
         sent = ctx.offload.finished_sending
         ctx.last_delivered = ctx.last_delivered or bool(sent)

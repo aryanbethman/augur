@@ -78,8 +78,7 @@ class ReplayCost:
     # tokens it was scheduled in each step (1 + drafts for a decode), by call id.
     outs: list[dict] = field(default_factory=list)
     toks: list[dict] = field(default_factory=list)
-    # KV offload: job id -> when the logged worker reported it finished (the
-    # start of the step whose output carried it; the worker polls then).
+    # KV offload: job id -> an instant to end it at, so that the step whose output carried it reports it (_reported_at).
     kv_done: dict[int, int] = field(default_factory=dict)
     # Every logged schedule, empty ones too (log time 0 = first event): an
     # empty step can still matter (it hands a KV connector new requests).
@@ -134,7 +133,9 @@ class ReplayCost:
         outs = [{call_id(r): n for r, n in u["out"].items()} for _, u in st]
         toks = [{call_id(r): n for r, n in s["tok"].items()} for s, _ in st]
         sched_t = {e["k"]: e["t"] for e in ev if e["ev"] == "sched"}
-        kv_done = {jid: sched_t[e["k"]] - t0 for e in ev if e["ev"] == "upd" for jid in e.get("jobs", ())}
+        ran = {e["k"] for e in ev if e["ev"] == "sched" and e["tok"]}
+        kv_done = {jid: _reported_at(e, sched_t, ran, is_async(ev)) - t0
+                   for e in ev if e["ev"] == "upd" for jid in e.get("jobs", ())}
         kv_done_step = {jid: i for i, (_, u) in enumerate(st) for jid in u.get("jobs", ())}
         sched_times = sorted(t - t0 for t in sched_t.values())
         first_sched_ns: dict[str, int] = {}
@@ -203,6 +204,18 @@ class ReplayCost:
         return d
 
 
+def _reported_at(upd: dict, sched_t: dict[int, int], ran: set[int], async_run: bool) -> int:
+    """An instant for a transfer to end at so that the worker reports it in the step of ``upd``, as the log says. A worker
+    that polls when it launches a step (vLLM 0.33): the step's start. One that polls until the step ends (0.36): after
+    the step before has ended and by the time this one does; a step that ran nothing polls once, at its start.
+    Called by: ReplayCost.from_log."""
+    from augur.sim.offload import POLLS_AT_STEP_END
+    start = sched_t[upd["k"]]
+    if not POLLS_AT_STEP_END or upd["k"] not in ran:
+        return start
+    return upd["t"] if async_run else start + 1
+
+
 def _drop_idle_rounds(costs: list[ReplayCost]) -> None:
     """A real DP group goes on running dummy forwards on every rank until its next finish-sync after the last
     request is done (vLLM's dp_sync_interval); augur's group sleeps then, so those rounds have no counterpart.
@@ -249,7 +262,8 @@ class ReplayWorkload(Workload):
                 if e["ev"] == "sched":
                     last_sched_t = e["t"]
                 elif e["ev"] == "abort":
-                    self._aborts.update((call_id(rid), e["t"] - t0) for rid in e["rids"])
+                    # 1 ns apart: the blocks are freed, and later evicted, in the logged order
+                    self._aborts.update((call_id(rid), e["t"] - t0 + i) for i, rid in enumerate(e["rids"]))
                 elif e["ev"] == "add":
                     if e["rid"].endswith("@d"):
                         continue  # a decode engine's request follows its prefill (PD): not a client arrival

@@ -260,3 +260,31 @@ def test_a_replay_reuses_the_request_ids_the_logged_engine_used(tmp_path, sessio
     rep = next(tmp_path.glob("rep.*.jsonl"))
     added = {json.loads(line)["rid"] for line in open(rep) if '"ev":"add"' in line}
     assert added == set(new.values())
+
+
+@pytest.mark.parametrize("at_step_end", [True, False])
+@pytest.mark.parametrize("sched", ["--no-async-scheduling", "--async-scheduling"])
+def test_a_copy_is_reported_by_the_step_it_ends_in_or_by_the_next(monkeypatch, tmp_path, sessions, sched, at_step_end):
+    """vLLM 0.36 adds the copies that finished while the GPU ran a step to that step's output; 0.33 polls once, at the
+    step's launch. Either rule must hold for every copy of a run, whichever vLLM is installed."""
+    from augur import cli
+    ends = {}
+    post = SimOffloadWorker.post_forward
+
+    def watch(self, m, forward_end_ns, poll_ns):
+        ends.update({jid: self._times(t)[1] for jid, t in self._inflight.items()})
+        out = post(self, m, forward_end_ns=forward_end_ns, poll_ns=poll_ns)
+        ends.update({jid: self._times(t)[1] for jid, t in self._inflight.items()})
+        return out
+    monkeypatch.setattr(SimOffloadWorker, "post_forward", watch)
+    monkeypatch.setattr(SimOffloadWorker, "polls_at_step_end", at_step_end)
+    assert cli.main([*BASE, sched, "--kv-offload-gib", "1", "--workload", str(sessions), "--output", str(tmp_path / "o.csv"),
+                     "--step-log-vllm", str(tmp_path / "log")]) == 0
+    events = [json.loads(line) for line in open(next(tmp_path.glob("log.*.jsonl")))]
+    start = {e["k"]: e["t"] for e in events if e["ev"] == "sched" and e["tok"]}
+    reported = [(e, j) for e in events if e["ev"] == "upd" and e["k"] in start for j in e.get("jobs", ())]
+    assert len(reported) > 5
+    for e, j in reported:
+        assert ends[j] <= (e["t"] if at_step_end else start[e["k"]])
+    during = sum(ends[j] > start[e["k"]] for e, j in reported)
+    assert during > 0 if at_step_end else during == 0

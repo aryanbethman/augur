@@ -23,6 +23,8 @@ from collections import Counter
 from dataclasses import dataclass
 from unittest.mock import patch
 
+from augur.sim.offload import POLLS_AT_STEP_END
+
 try:
     from lmcache.integration.vllm import vllm_multi_process_adapter as _adapter
     from lmcache.integration.vllm.lmcache_mp_metadata import LMCacheMPConnectorMetadata
@@ -324,6 +326,12 @@ class SimLMCacheWorker:
     SimWorker.execute_model, Coordinator (next_end, deliverable)."""
 
     metadata_type = LMCacheMPConnectorMetadata
+
+    @property
+    def polls_at_step_end(self) -> bool:
+        """As in augur.sim.offload; LMCache allows it since 0.6. Called by: SimWorker._offload_output."""
+        from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
+        return POLLS_AT_STEP_END and "supports_transfer_polling" in vars(LMCacheMPConnector)
 
     def __init__(self, client: Client, link, tensor_parallel_size: int) -> None:
         self.client, self.link, self.tp = client, link, tensor_parallel_size

@@ -18,6 +18,9 @@ kv_offload/cpu/gpu_worker.py):
   step's stores wait for the next step. Then the worker polls: every transfer
   finished by then is reported (job ids to the scheduler; requests whose
   async load finished, as finished_recving).
+  Since vLLM 0.36 (``POLLS_AT_STEP_END``) it goes on polling while the GPU runs
+  the step and the step's output takes what finished meanwhile, so a transfer
+  is reported by the step it ends in, not by the next.
 
 A transfer takes latency + bytes / bandwidth (``OffloadLink``), the cost
 LLMServingSim gives a kv_load / kv_evict row on its CPU memory. Lanes do not
@@ -39,7 +42,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+# vLLM's worker reports the transfers that finished while the GPU ran a step with that step's output (0.36), not only
+# those finished when it launched the step (0.33).
+POLLS_AT_STEP_END = "supports_transfer_polling" in vars(OffloadingConnector)
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,7 @@ class SimOffloadWorker:
     Coordinator (next_end, deliverable). Calls: OffloadLink."""
 
     metadata_type = OffloadingConnectorMetadata
+    polls_at_step_end = POLLS_AT_STEP_END
     finished_sending: frozenset = frozenset()  # vLLM's offloading tracks its stores by job, not by request
 
     def __init__(self, link: OffloadLink, block_bytes: int, replay_done_ns: dict[int, int] | None = None, net=None,

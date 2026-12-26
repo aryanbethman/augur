@@ -49,6 +49,23 @@ def test_pd_pulls_sharing_a_decode_link_take_longer(tmp_path, workload):
     assert sum(int(r["latency"]) for r in shared) > sum(int(r["latency"]) for r in alone)
 
 
+@pytest.mark.parametrize("mode", SCHEDULING)
+def test_a_pull_is_heard_of_when_the_step_it_ends_in_does(monkeypatch, tmp_path, workload, mode):
+    """vLLM 0.36 hands the scheduler the pulls that ended during a step with that step's output, 0.33 with the next's."""
+    from augur import cli
+    from augur.sim import coordinator
+    mean = {}
+    for at_step_end in (True, False):
+        monkeypatch.setattr(coordinator, "POLLS_AT_STEP_END", at_step_end)
+        out = tmp_path / f"{at_step_end}.csv"
+        assert cli.main([*PD, "--workload", workload, "--output", str(out), SCHEDULING[mode], "--pd-link-bw", "2"]) == 0
+        with open(out) as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 20
+        mean[at_step_end] = sum(int(r["TTFT"]) for r in rows) / len(rows)
+    assert mean[True] < mean[False] < mean[True] + 40e6  # sooner, by a step or two
+
+
 # vLLM runs data parallel in one engine per rank for MoE models only.
 MOE_MODEL = "Qwen/Qwen3-30B-A3B"
 MOE_CONFIG = {"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "hidden_size": 2048,

@@ -16,6 +16,7 @@ clocked down, are not augur's error: leave those out when averaging.
 from __future__ import annotations
 
 import argparse
+import csv
 import glob
 import json
 import os
@@ -93,6 +94,13 @@ def server_flags(run: str) -> tuple[dict, list[str]]:
     return a, flags
 
 
+def given_up(path: str) -> list[tuple[int, int]]:
+    """(ns waited, output tokens received) of the calls whose client gave up. Called by: check."""
+    csv.field_size_limit(1 << 30)  # a row holds every token's latency
+    with open(path, newline="") as f:
+        return [(int(r["latency"]), int(r["output"])) for r in csv.DictReader(f) if r.get("cancelled") in ("1", "True")]
+
+
 def check(run: str, traces: dict, out: str, times: bool, replay: bool, extra_args: list[str]) -> dict:
     """One run's replay and times. Called by: main."""
     from augur.trace.workload import call_id
@@ -143,8 +151,15 @@ def check(run: str, traces: dict, out: str, times: bool, replay: bool, extra_arg
             for path in written:
                 os.remove(path)
         if times and not several and tp == 1 and os.path.exists(f"{run}/client.csv"):
+            gave_up = given_up(f"{run}/client.csv")
+            if gave_up and "cancel_after_ns" not in open(found[1]).read():  # the client's --request-timeout-s
+                extra_args = [*extra_args, "--request-timeout-s", str(round(min(t for t, _ in gave_up) / 1e9, 2))]
             augur("--num-entries", str(len({c.split("#")[0] for c in adds})), "--output", f"{rep}.csv", *extra_args)
+            if gave_up:  # calls and the output tokens they had received, real and augur
+                res["given_up"] = [[len(x), sum(n for _, n in x)] for x in (gave_up, given_up(f"{rep}.csv"))]
             real, sim = load(f"{run}/client.csv"), load(f"{rep}.csv")
+            if not real or not sim:
+                return res  # every client gave up: no call has a full set of times
             mean = lambda rows, m: sum(float(x[m]) for x in rows.values()) / len(rows)
             rate = lambda rows: sum(float(x["output"]) for x in rows.values()) / (
                 max(float(x["end_time"]) for x in rows.values()) - min(float(x["arrival"]) for x in rows.values()))
@@ -170,7 +185,7 @@ def main() -> int:
     os.makedirs(out, exist_ok=True)
     traces = {}
     for path in {os.path.realpath(x) for d in a.traces for x in glob.glob(f"{d}/**/*.jsonl", recursive=True)}:
-        if not re.search(r"\.\d+\.jsonl$", path) and (t := read_trace(path)):  # .<pid>.jsonl: a step log
+        if not re.search(r"\.\d{3,}\.jsonl$", path) and (t := read_trace(path)):  # .<pid>.jsonl: a step log (sps0.2.jsonl is not)
             traces[path] = t
     runs, seen = [], set()
     for log in (x for d in a.runs for x in sorted(glob.glob(f"{d}/**/steps*.jsonl", recursive=True))):

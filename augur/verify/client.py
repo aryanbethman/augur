@@ -120,7 +120,8 @@ class Client:
     async def run(self) -> Recorder:
         timeout = aiohttp.ClientTimeout(total=None)
         # No connection cap: aiohttp's default of 100 would queue calls in the client.
-        async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(limit=0)) as http:
+        # vLLM closes a connection idle for 5 s; drop ours well before, or a call sent at that instant is lost
+        async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=2)) as http:
             self._t0 = time.monotonic_ns()
             tasks = []
             for e in self.workload.entries():

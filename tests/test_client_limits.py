@@ -152,3 +152,23 @@ def test_a_run_with_calls_given_up_replays_its_own_log_exactly(monkeypatch, tmp_
     # the log knows what the engine did: a call whose last token was on its way when the client left counts as finished
     gone = [sum(r["cancelled"] == "1" for r in rs) for rs in (again, rows)]
     assert 0 < gone[0] <= gone[1]
+
+
+def test_calls_given_up_together_are_freed_in_the_logged_order(monkeypatch, tmp_path):
+    """vLLM frees the requests of one abort message in a set's order, which decides whose cached blocks go first."""
+    from augur.verify import hooks
+    from augur.verify.replay import ReplayWorkload
+
+    trace, log = tmp_path / "trace.jsonl", tmp_path / "log.jsonl"
+    trace.write_text("".join(json.dumps({"input_toks": 32, "output_toks": 9, "arrival_time_ns": i}) + "\n" for i in range(3)))
+    written = []
+    sched = hooks.LoggingScheduler.__new__(hooks.LoggingScheduler)
+    freed = [type("R", (), {"request_id": f"req_{i}"}) for i in (2, 0, 1)]
+    monkeypatch.setattr(hooks.Scheduler, "finish_requests", lambda self, ids, status: freed)
+    monkeypatch.setattr(sched, "_logger", lambda: type("L", (), {"write": staticmethod(written.append)}), raising=False)
+    monkeypatch.setattr(hooks, "CLOCK", lambda phase: 1000)
+    sched.finish_requests(["req_0", "req_1", "req_2"], hooks.RequestStatus.FINISHED_ABORTED)
+    adds = [{"ev": "add", "t": i, "rid": f"req_{i}", "prompt": 32} for i in range(3)]
+    log.write_text("".join(json.dumps(e) + "\n" for e in [*adds, *written]))
+    calls = list(ReplayWorkload(str(trace), log_path=str(log)).entries())
+    assert [c.call_id for c in sorted(calls, key=lambda c: c.abort_ns)] == ["req_2", "req_0", "req_1"]

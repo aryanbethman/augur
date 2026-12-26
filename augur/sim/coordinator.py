@@ -20,8 +20,11 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from vllm.v1.outputs import KVConnectorOutput
+
 from augur.cost import adjust_gpu_ns
 from augur.sim.engine import SimEngine, _stepping
+from augur.sim.offload import POLLS_AT_STEP_END
 from augur.sim.router import Router
 from augur.trace.metrics import CallRecord, Recorder
 from augur.trace.workload import Call, Session, Workload, strip_pd_suffix
@@ -354,9 +357,22 @@ class Coordinator:
         if p is not None and p_rid is not None:
             p.ctx.deliver_sending.add(p_rid)
 
+    @staticmethod
+    def _take_pulls(eng: SimEngine) -> None:
+        """Prefill/decode: the KV pulls that ended while this step ran reach the scheduler with the step's output, as in
+        vLLM since 0.36 (augur.sim.offload.POLLS_AT_STEP_END); 0.33 reports them with the next step's. The output itself
+        was applied when the step began, before they had ended. Called by: _on_step_done."""
+        ctx = eng.ctx
+        eng.core.scheduler._update_from_kv_xfer_finished(KVConnectorOutput(
+            finished_sending=set(ctx.deliver_sending) or None, finished_recving=set(ctx.deliver_recving) or None))
+        ctx.deliver_recving.clear()
+        ctx.deliver_sending.clear()
+
     def _on_step_done(self, ev: _Event) -> None:
         eng, outputs = ev.payload
         eng.busy = False
+        if POLLS_AT_STEP_END and (eng.ctx.deliver_recving or eng.ctx.deliver_sending):
+            self._take_pulls(eng)
         if eng.spec.kv_events:
             # vLLM published this step's KV events when it applied the outputs; the
             # router hears of them when the step lands.

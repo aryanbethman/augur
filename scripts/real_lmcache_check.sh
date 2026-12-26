@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Real vLLM + a real LMCache server (GPU 0), then augur with --lmcache-gib on the same trace.   NOT RUN YET (2026-12-26).
-# usage: [ASYNC=1] [L1_GIB=16] [KV_GIB=4] [GBPS=12.7] [AUGUR_VENV=DIR with vllm, lmcache and augur] scripts/real_lmcache_check.sh
+# Real vLLM + a real LMCache server (GPU 0), then augur with --lmcache-gib on the same trace.
+# usage: [ASYNC=1] [L1_GIB=16] [KV_GIB=4] [GBPS=12.7] [AUGUR_VENV=DIR with vllm, lmcache and augur] [OUT=DIR] scripts/real_lmcache_check.sh
 #   KV_GIB: a small GPU cache, so that turns come back from LMCache. GBPS: this host's measured GPU<->CPU copy rate.
 #   Needs ~15 min of GPU and L1_GIB of host memory. Writes out/real/swe50_lmcache<GIB>[_async].
 #   Compares the prefix hits each call was scheduled with (GPU + LMCache, from vLLM's own step log) and end-to-end times.
@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 async=${ASYNC:-0}; gib=${L1_GIB:-16}; kv=${KV_GIB:-4}
 out=out/real/swe50_lmcache$gib; [ "$async" = 1 ] && out=${out}_async || true
+out=${OUT:-$out}
 mkdir -p "$out"; rm -f "$out"/steps.*.jsonl "$out"/augur.*.jsonl
 VENV=${AUGUR_VENV:-$HOME/augur/.venv}; P=$VENV/bin/python
 W=${AUGUR_FORK:-$HOME/llmss-vllm-sim-20261114}/workloads/swe-bench-qwen3-30b-a3b-50-sps0.2.jsonl

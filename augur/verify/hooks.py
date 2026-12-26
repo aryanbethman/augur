@@ -127,7 +127,8 @@ class _LoggingMixin:
         gone = super().finish_requests(request_ids, finished_status)
         log = self._logger()
         if log and gone and finished_status == RequestStatus.FINISHED_ABORTED:
-            log.write({"ev": "abort", "t": CLOCK("abort"), "rids": sorted(r.request_id for r in gone)})
+            # in the order they were freed: vLLM takes several at once from a set, and the order decides what is evicted
+            log.write({"ev": "abort", "t": CLOCK("abort"), "rids": [r.request_id for r in gone]})
         return gone
 
     def schedule(self, *args, **kwargs):
