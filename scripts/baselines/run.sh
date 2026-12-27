@@ -58,10 +58,12 @@ V=""; PX=""   # variant suffix of the outputs, and extra pricer.py arguments (re
 
 prepare() {
   $PY $S/workloads.py prepare $dir $wl $O $PREP > /dev/null && for s in vidur frontier blis; do $PY $S/workloads.py $s $O; done
+  # a BLIS with the engine in its own repository runs one vLLM release and refuses a scenario that names one
+  [ -d $BASE/inference-sim/engines/vllm ] && sed -i 's/, version: "[0-9.]*"//' $O/scen/scenario.yaml
   # what was run: the simulators' commits and BLIS's engine module, Go, and this checkout
   { echo "{"
     for d in vidur Frontier inference-sim; do echo "\"$d\": \"$(git -C $BASE/$d rev-parse HEAD)\","; done
-    echo "\"blis_vllm\": \"$(basename $(ls -d $BASE/inference-sim/.gopath/pkg/mod/github.com/inference-sim/blis-vllm@*))\","
+    [ -d $BASE/inference-sim/engines/vllm ] || echo "\"blis_vllm\": \"$(basename $(ls -d $BASE/inference-sim/.gopath/pkg/mod/github.com/inference-sim/blis-vllm@*))\","
     echo "\"go\": \"$($HOME/opt/go/bin/go version)\", \"augur\": \"$(git -C $W rev-parse HEAD)\""
     echo "}"; } > $O/versions.json
 }
@@ -82,6 +84,13 @@ augur() {
 
 blis_build() {
   [ -x $BASE/inference-sim/blis-ext ] && return
+  if [ -d $BASE/inference-sim/engines/vllm ]; then  # since December 2026 the vLLM engine is in the same repository
+    rm -rf $BASE/blis-src && mkdir $BASE/blis-src && (cd $BASE/inference-sim && git archive HEAD) | tar -x -C $BASE/blis-src &&
+      cd $BASE/blis-src && sed 's#b/blis-vllm/vllmengine#b/engines/vllm/vllmengine#; s#a/blis-vllm/vllmengine#a/engines/vllm/vllmengine#' $S/blis_vllm.patch | patch -p1 &&
+      sed -i 's#inference-sim/blis-substrate/contracts#inference-sim/inference-sim/substrate/contracts#' engines/vllm/vllmengine/extpricer.go &&
+      PATH=$HOME/opt/go/bin:$PATH GOPATH=$BASE/gopath CGO_ENABLED=0 go build -p 4 -o $BASE/inference-sim/blis-ext .
+    return
+  fi
   local mod=$(ls -d $BASE/inference-sim/.gopath/pkg/mod/github.com/inference-sim/blis-vllm@*/)
   rm -rf $BASE/blis-vllm-ext && cp -r $mod $BASE/blis-vllm-ext && chmod -R u+w $BASE/blis-vllm-ext
   (cd $BASE/blis-vllm-ext && patch -p2 < $S/blis_vllm.patch) || return 1
