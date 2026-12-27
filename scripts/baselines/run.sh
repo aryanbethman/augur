@@ -58,8 +58,6 @@ V=""; PX=""   # variant suffix of the outputs, and extra pricer.py arguments (re
 
 prepare() {
   $PY $S/workloads.py prepare $dir $wl $O $PREP > /dev/null && for s in vidur frontier blis; do $PY $S/workloads.py $s $O; done
-  # a BLIS with the engine in its own repository runs one vLLM release and refuses a scenario that names one
-  [ -d $BASE/inference-sim/engines/vllm ] && sed -i 's/, version: "[0-9.]*"//' $O/scen/scenario.yaml
   # what was run: the simulators' commits and BLIS's engine module, Go, and this checkout
   { echo "{"
     for d in vidur Frontier inference-sim; do echo "\"$d\": \"$(git -C $BASE/$d rev-parse HEAD)\","; done
@@ -116,6 +114,8 @@ blis() {
   blis_build || return 1
   local bin=$BASE/inference-sim/blis-ext
   [ "$(get scheduling_policy)" = priority ] && { blis_prio_build || return 1; bin=$BASE/inference-sim-prio/blis-ext-prio; }
+  # a BLIS with the engine in its own repository runs one vLLM release and refuses a scenario that names one
+  [ -d $BASE/inference-sim/engines/vllm ] && sed -i 's/, version: "[0-9.]*"//' $O/scen/scenario.yaml
   local mml=$(get max_model_len) flags="" k=$(get spec_k)
   # sessions: closed loop (think times in the trace) in the normal run, recorded arrivals in the replay
   if grep -q accumulate $O/blis$V.yaml; then
