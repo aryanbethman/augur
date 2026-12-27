@@ -100,9 +100,10 @@ def _kv_run(workload, *args):
 
 def test_kv_size_follows_the_hardware_and_matches_real_vllm_runs(workload):
     # Real vLLM 0.33 on an RTX 4060 Ti, same model and flags (out/real/*/server.log, 7 runs without speculation):
-    # "GPU KV cache size" 84,704-87,680 tokens, the reserve moving 0.65-0.97 GiB from run to run.
+    # "GPU KV cache size" 84,704-87,680 tokens, the reserve moving 0.65-0.97 GiB from run to run; 87,680 in all 40 plain
+    # runs of Dec 26-27 (the lower ones were first starts, which compile the model, or had company on the GPU).
     tokens, err = _kv_run(workload, "--hardware", "RTX4060Ti")  # reserve measured by the profile
-    assert 84_704 <= tokens <= 87_680 and "estimated" not in err
+    assert tokens == pytest.approx(87_680, rel=0.005) and "estimated" not in err  # vLLM logs GiB with two decimals
     tokens, err = _kv_run(workload, "--hardware", "RTX4060Ti", "--cost", "fixed")  # reserve estimated, warned once
     assert 84_704 <= tokens <= 87_680 and err.count("estimated") == 1
 
@@ -112,7 +113,7 @@ def test_ngram_runs_keep_the_kv_cache_real_ngram_runs_kept(workload):
     # reserve 0.13 GiB above plain runs' (2026-11-24; before, augur gave them a plain run's KV cache).
     plain, _ = _kv_run(workload, "--hardware", "RTX4060Ti")
     ngram, _ = _kv_run(workload, "--hardware", "RTX4060Ti", "--num-speculative-tokens", "3")
-    assert 81_104 <= ngram <= 86_400
+    assert ngram == pytest.approx(86_400, rel=0.005)  # as in the later runs, with the model compiled before
     assert 0.12 * 2**30 // 1_835_008 * 16 < plain - ngram < 0.14 * 2**30 // 1_835_008 * 16  # 0.13 GiB, 1.75 MiB/block
 
 
@@ -127,7 +128,7 @@ def test_hbm_gb_overrides_the_hardware_preset_and_unknown_hardware_needs_it(work
 def test_kv_reserve_flag_overrides_the_measured_reserve(workload):
     base, _ = _kv_run(workload, "--hardware", "RTX4060Ti", "--kv-reserve-gib", "0")
     measured, _ = _kv_run(workload, "--hardware", "RTX4060Ti")
-    assert 0.85 * 2**30 // 1_835_008 * 16 < base - measured < 0.95 * 2**30 // 1_835_008 * 16  # 0.90 GiB, 1.75 MiB/block
+    assert 0.60 * 2**30 // 1_835_008 * 16 < base - measured < 0.70 * 2**30 // 1_835_008 * 16  # 0.65 GiB, 1.75 MiB/block
 
 
 def _latency(tmp_path, workload, name, *args):

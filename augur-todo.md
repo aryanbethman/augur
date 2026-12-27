@@ -50,16 +50,17 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but augur and BLIS rank
    the routers differently at 64 and 1,024 engines. Settling which router is best needs more GPUs (rented).
 
-## 2. Accuracy (docs/accuracy.md section 9)
+## 2. Accuracy (docs/accuracy.md sections 9 and 10)
 
 3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
    slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
-4. [ ] **Bursts:** TTFT is 9.6% low on the blind test. The breakdown tool cannot say why: its split of step time and decisions
-   means nothing on lightly loaded runs, where a small shift in time changes every batch.
+4. [ ] **Decode steps of plain chat are priced about 2% too slow** (0.3 ms with a few requests, 1.4 ms with 65-96), which makes busy chat
+   6% slow end to end (docs/accuracy.md section 10). The attention kernel, timed on real batches, explains the measured steps, so the
+   rest of the step is what is off: time whole model steps inside vLLM's CUDA graph and compare.
 5. [ ] **The front end:** about 4 ms too slow at light load since the host runs at full CPU speed; a disconnect takes 0.3 ms, not 3.4.
-6. [ ] **Two step-time gaps:** a prefill chunk below 2,048 tokens beside a few decodes takes about 5 ms longer than priced, and
-   decodes sharing much of their KV are 3-5% too slow at 48 requests or more, too fast below 16; prefill chunks that read a shared
-   prefix are not discounted.
+6. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not
+   priced (in batches of 3 to 7 it matters who runs side by side); prefill chunks that read a shared prefix are not discounted.
+   The finer grid and the decode measurements (`augur.profile`, stages layers and decode) exist for Qwen3-1.7B on the RTX 4060 Ti only.
 7. [ ] **LMCache replay:** the step log lacks the lookups' answers and the loads' ends.
 
 ## 3. Standalone and reusable

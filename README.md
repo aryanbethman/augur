@@ -170,6 +170,8 @@ augur/
     profiles.py        which GPU profiles exist
   profile.py           `python -m augur.profile`: profile a GPU and model, convert, record provenance
   profile_shared.py    measure and fit how decode attention speeds up when requests share KV blocks
+  profile_decode.py    decode steps as vLLM runs them: padded batches, requests of unequal context
+  profile_grid.py      the fork's profiler with a finer grid where steps bend
   profiles/            shipped profiles: <hardware>/<org>--<model>/<dtype>-tp<N>.json.gz
   trace/               workloads in (fork JSONL), per-call results out (fork CSV)
   verify/              checking against real vLLM (table above)
@@ -234,4 +236,5 @@ to `--max-kv` tokens, `--max-batch-tokens` per step), records vLLM's memory
 accounting, converts the result into `augur/profiles/` and prints what to
 commit. `--dry-run` shows the commands first. On the RTX 4060 Ti the shipped
 grid takes about 7 hours and reproduces the shipped profile (docs/accuracy.md
-section 2); `python -m augur.profile_shared` adds the shared-KV term.
+section 2); its stages `shared` and `decode` (a minute or two each) add shared KV and uneven
+batches, which agent workloads need.

@@ -1255,8 +1255,8 @@ next schedule. The real runs' replays are unchanged.
 Same host (two RTX 4060 Ti, i7-12700, CPU governor `performance`), Qwen3-1.7B unless said otherwise. Errors are augur minus real,
 on the mean of TTFT / TPOT / latency over all calls.
 
-**Every real run so far.** 149 runs replay step for step, 725,471 steps: 132 on 0.33 (601,145), the six on 0.36 (51,676), the five of
-Qwen3-4B (28,817) and the six prefill/decode runs (43,833). Three do not: two recorded before their log held what the replay needs
+**Every real run so far.** 191 runs replay step for step, 988,840 steps: 166 on 0.33 (825,062), the six on 0.36 (51,676), 13 of
+Qwen3-4B (68,269) and the six prefill/decode runs (43,833). Three do not: two recorded before their log held what the replay needs
 (arrival times for a deadline policy; the order in which aborted calls are freed) and a latency probe without a trace.
 
 **Blind tests.** The predictions were written and their checksums locked before any real run of these workloads. Each workload ran
@@ -1273,11 +1273,12 @@ twice for real; the two runs differ from their mean by at most 1%.
 | multi-turn chat, busy | +6.8% | +2.8% | +3.4% |
 | bursts | -9.6% | -1.6% | -2.5% |
 
-- **A new measurement of the layers was not adopted.** Matrix multiplies step up every 128 tokens on this GPU, which the shipped
+- These are the errors of the profile of that time. Section 10 has what was wrong with it and five more blind tests.
+- **A new measurement of the layers was not adopted by itself** (it is part of the profile of section 10). Matrix multiplies step up every 128 tokens on this GPU, which the shipped
   profile's points (512, 1,024, 2,048) do not show, and a measurement every 8 tokens came out about 5% faster above 512. It would have
   helped the long documents of the first test (+11.7% to -2.2% TTFT) but made the 88 older runs slightly worse. The second test (last
   four rows) was to decide, by a rule written first: mean absolute error over its 12 numbers. 3.98% as shipped, 4.02% with the new
-  table, so the profile stays.
+  table, so the profile stayed.
 - **CPU speed matters.** With the governor on `powersave` an idle host's decode steps take 6-11% longer.
 
 **A second model, Qwen3-4B**, profiled with `augur.profile` and predicted before any real run (one real run each; every other constant
@@ -1369,9 +1370,74 @@ requests read the same blocks, and prices that. LLMServingSim's latency errors o
 the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). 16 engines, SWE-bench sessions, mean TTFT:
 - Light load, round-robin: a shared pool cuts 580-619 ms to 207-221 (hit rate 17 to 88%): any engine finds any session's KV.
   With cache-aware routing (about 142 ms) it changes nothing.
-- 25 sessions per engine, cache-aware: no CXL 357 ms, private 283, shared 255; p99 3.7 / 2.3 / 1.8 s.
+- 25 sessions per engine, cache-aware, at 64 engines: no CXL 357 ms, private 285, shared by 16 281, shared by 64 268; p99 4.1 / 2.5 /
+  2.5 / 2.0 s. At 256 engines 341 / 275 / 272 / 284 ms. CXL cuts the mean by about 20% and the p99 by about 40%; sharing the pool adds
+  nothing consistent. (An earlier 16-engine run read as a gain from sharing, 255 against 283 ms; it does not hold at scale.)
 - 50 per engine: the CPU cache in front of it decides. At 4 / 16 / 32 GiB of CPU cache, CXL takes 19.2 / 15.0 / 10.2 s to
   14.6 / 10.1 / 10.1 s. The pool's size (32 to 128 GiB) makes no difference.
+
+## 10. Long documents, agents, and the comparison on agentic traces (2026-12-27)
+
+Long documents came out 11.7% too slow on TTFT in the first blind test. Looking for the cause turned up five errors. None of the fixes is
+fitted to a serving run:
+
+- **Lookup of steps with a prefill.** The table holds more decode counts for steps without a prefill than beside one. For a count missing
+  beside a prefill, the lookup inherited from LLMServingSim takes the nearest measured one instead of a value in between (72 decodes
+  priced as 64, 80 as 91). augur now interpolates; `--lss-loop-compat` keeps the old rule for comparisons.
+- **A coarse grid.** A full 2,048-token step was 3-5% too slow. The layers are now measured every 8 tokens, and attention beside a prefill at
+  more decode counts and KV lengths (`augur.profile_grid`).
+- **KV cache size.** The profile's memory number was a median over starts that included first ones, which compile the model. 85,552 tokens
+  against 87,680 on the real server; now 87,888.
+- **Order at the front end.** augur added a delay per prompt token and so let a short prompt overtake a long one sent with it. A real
+  server hands calls over in the order they were sent (rank correlation 1.00 in bursts; 0.05 with prompt length).
+- **Decode steps of agents.** Batches of few requests with long, unequal contexts were up to 15% off, and shared prompts had only been
+  measured to 4,096 tokens of context. Both are now timed on the kernel with made-up batches (`augur.profile_decode`,
+  `augur.profile_shared`, grid `long`): 2.4% mean error on the attention of 360 batches of real runs, from 6.1%.
+
+**Blind tests 3 to 7.** Predictions locked by checksum first, then two real runs of each workload. Mean absolute error over TTFT, TPOT
+and latency of the test's workloads:
+
+| Test | Workloads | Published before | Candidate at the time |
+| --- | --- | --- | --- |
+| 3 | agents, documents + chat, surge, bursts | 12.5% | 6.1% |
+| 4 | Mooncake tool-agent, AgentX | 3.6% | 5.3% |
+| 5 | GAIA, OpenHands x 3, AgentX with 16 GiB offload | 6.8% | 5.5% |
+| 6 | agents, documents + chat, surge, long documents | 16.5% | 3.3% |
+| 7 | OpenHands and GAIA (sessions not used before), busy chat, long documents | 5.9% | 3.3% |
+
+Tests 3 to 5 led to the last three fixes. Test 7 is the only one of the final version, which had to pass a rule written before it was
+scored: no worse than 0.1 points on the older real runs (86 runs; TTFT 3.39 to 3.45%, TPOT 1.82 to 1.71%, latency 2.40 to 2.27%), better
+over the 21 earlier blind workloads (4.14 to 3.75%), and not worse on test 7 (5.00 to 3.28%). Its numbers, TTFT / TPOT / latency:
+OpenHands -4.6 / -3.3 / -3.9%, GAIA -0.5 / +2.6 / +2.2%, busy chat +5.6 / +5.8 / +5.7%, long documents -3.4 / -0.2 / -1.3%.
+
+- **Overload magnifies step errors.** Steps 1% slower or faster move the TTFT error of the surge workload from +18% to +34% or +2%.
+- **Busy chat is the weakest.** Decode steps are priced about 2% too slow, by 0.3 ms with few requests and 1.4 ms with 65-96. Open.
+- **Order can matter more than price.** Mooncake's trace has 28 arrival times for 400 calls. With the order the real client happened to send
+  them in, cache hits match (35.4 against 35.6%, 35.8 against 36.4%) and TTFT is +7 to +13%; with random orders it is +9 to +21%.
+
+**Agentic traces against the other simulators.** Latency error on the mean of two real runs. BLIS (f2774ce6) has augur's step price without
+the shared-KV term, and of its two ways to state prompts the better one per workload; LLMServingSim has its own profile of this GPU
+(November). Both get the real server's KV size.
+
+| Workload | augur | LLMServingSim | BLIS | augur without shared-KV price |
+| --- | --- | --- | --- | --- |
+| OpenHands, test 7 | -3.9% | +7.6% | +9.0% | +7.6% |
+| GAIA, test 7 | +2.2% | -0.9% | +7.6% | +3.2% |
+| AgentX (Claude Code, lengths / 8) | +0.8% | +1.8% | +1.3% | +4.1% |
+| GAIA, test 5 | +0.5% | +2.5% | -6.7% | -0.1% |
+| OpenHands x 3, test 5 | -1.6% | +6.3% | +12.7% | +10.1% |
+| Mooncake tool-agent | +9.6% | +26.4% | +20.5% | +22.2% |
+| synthetic agents, test 3 | -3.6% | +21.7% | -29.0% | +21.4% |
+| synthetic agents, test 6 | -1.4% | +20.1% | -19.5% | +20.5% |
+| mean absolute, latency | 2.9% | 10.9% | 13.3% | 11.1% |
+| mean absolute, TTFT | 5.9% | 14.8% | 30.4% | 15.9% |
+
+What augur has over the others here is the price of shared KV; without it, it does as well as LLMServingSim. Only the test 7 rows are blind
+for augur. On SWE-bench sessions with Qwen (section 3) BLIS and augur are both within about 1%; with a 16 GiB CPU tier BLIS is 10-12% off,
+augur 2-3%.
+
+Traces: Mooncake (FAST'25, Apache-2.0), SemiAnalysis's cc-traces-weka-062126 (Apache-2.0), LMCache's agentic traces (CC-BY-4.0);
+`scripts/agent_traces.py` turns them into workloads.
 
 ## Modeled, not yet checked against real vLLM
 
