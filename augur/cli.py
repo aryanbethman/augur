@@ -326,6 +326,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--grammar-step-us", type=float, default=GRAMMAR_STEP_US,
                    help="with --structured-outputs: per-step CPU time for each request sampling under a grammar "
                         "(bitmask fill and FSM advance), on the engine's step like --step-cpu-us")
+    p.add_argument("--growing-sessions", action="store_true",
+                   help="a session's prompts without recorded token ids are longer and longer starts of one text, as an "
+                        "agent's turns are, so prefix caching finds the earlier turns (needs --filler-vocab)")
     p.add_argument("--filler-vocab", type=int, default=None,
                    help="fill unrecorded prompt tokens with in-vocabulary ids below this (match augur.verify.client runs)")
     p.add_argument("--no-recorded-outputs", action="store_true",
@@ -1007,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
                                   output_tokens=a.replay_tokens, int32_filler=int32_filler)
     else:
         workload = Workload(a.workload, max_entries=a.num_entries, recorded_outputs=not a.no_recorded_outputs,
-                            filler_vocab=a.filler_vocab, output_tokens=a.replay_tokens,
+                            filler_vocab=a.filler_vocab, output_tokens=a.replay_tokens, growing_sessions=a.growing_sessions,
                             replicas=a.replicate_sessions, replica_jitter_s=a.replicate_jitter_s,
                             int32_filler=int32_filler)
     router_options = dict(seed=a.router_seed, cache_threshold=a.router_cache_threshold,

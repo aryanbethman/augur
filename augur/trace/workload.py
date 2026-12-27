@@ -237,11 +237,14 @@ class Workload:
     replicas: int = 1
     replica_jitter_s: float = 5.0
     int32_filler: bool | None = None  # filler ids fit 32 bits: LMCache and vLLM 0.34+ store them so. None: if vLLM needs it
+    growing_sessions: bool = False  # filler prompts of one session are the starts of one text, as an agent's turns are
     defer_filler: bool = False  # --workers: leave drawing a prompt's filler ids to the worker (see _Deferred)
     _filler: _Filler = field(default_factory=_Filler)
     _generated: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        if self.growing_sessions and not self.filler_vocab:
+            raise ValueError("--growing-sessions needs --filler-vocab (ids drawn by name)")
         self._filler = _Filler(self.filler_vocab, _vllm_int32() if self.int32_filler is None else self.int32_filler)
         if self.output_tokens:
             with open(self.output_tokens) as f:
@@ -300,10 +303,12 @@ class Workload:
         if shift:
             rec_in = [(t + shift) % REPLICA_VOCAB for t in rec_in]
         if len(rec_in) < n_in:
+            # the first ids of a name do not depend on how many are drawn, so a longer turn starts with a shorter one
+            key = (session_id if self.growing_sessions and session_id is not None and not rec_in else call_id) + "/in"
             if self.defer_filler and self.filler_vocab:
-                rec_in = _Deferred(rec_in, call_id + "/in", n_in - len(rec_in), self.filler_vocab)
+                rec_in = _Deferred(rec_in, key, n_in - len(rec_in), self.filler_vocab)
             else:
-                rec_in += self._filler.ids(n_in - len(rec_in), call_id + "/in")
+                rec_in += self._filler.ids(n_in - len(rec_in), key)
         rec_out = list(d.get("output_tok_ids") or ())[:n_out] if self.recorded_outputs else []
         if shift:
             rec_out = [(t + shift) % REPLICA_VOCAB for t in rec_out]
