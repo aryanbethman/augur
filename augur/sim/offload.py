@@ -195,9 +195,12 @@ class SimOffloadWorker:
     def _submit(self, lane: _Lane, jid: int, job: TransferJob, req_id: str | None, after_ns: int) -> int:
         gpu = job.src_spec if isinstance(job.src_spec, GPULoadStoreSpec) else job.dst_spec
         nbytes = len(gpu.block_ids) * self.block_bytes
-        if self.replay_same_step is not None and jid in self.replay_done_ns and self.replay_same_step(jid):
-            # The logged worker reported it in this step: done at this step's start, so this step's poll reports it.
-            done = self.replay_done_ns[jid]
+        done = self.replay_done_ns.get(jid)
+        same_step = done is not None and self.replay_same_step is not None and self.replay_same_step(jid)
+        if same_step or (done is not None and done < after_ns):
+            # The logged worker reported it in this step (done at its start, so this step's poll reports it), or at a poll
+            # that comes, on this clock, before the work it queues behind is over: its CPU polled later than the log's
+            # step start says. The log decides.
             lane.queue.append(_Transfer(jid, req_id, lane is not self.stores, nbytes, done, done, in_fabric=False))
             self._inflight[jid] = lane.queue[-1]
             return done
@@ -214,7 +217,7 @@ class SimOffloadWorker:
         start = max(after_ns, lane.free_ns)
         end = start + self.link.transfer_ns(nbytes)
         if jid in self.replay_done_ns:
-            end = max(start, self.replay_done_ns[jid])  # earlier only if the replay already diverged
+            end = max(start, self.replay_done_ns[jid])  # earlier only behind a transfer of its lane still under way
         lane.free_ns = end
         lane.queue.append(_Transfer(jid, req_id, lane is not self.stores, nbytes, start, end))
         self._inflight[jid] = lane.queue[-1]

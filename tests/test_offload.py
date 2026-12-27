@@ -97,6 +97,13 @@ def test_a_sync_load_holds_the_step_and_finishes_no_request():
     assert done(out) == (set(), {1})
 
 
+def test_a_logged_completion_counts_even_before_the_step_it_queues_behind_is_over():
+    # async scheduling: the next step is scheduled, and polls, while this one's forward still runs (to 10 ms)
+    w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 6 * MS})
+    assert done(step(w, meta(loads={1: load("a", 2)}), now=0, gpu_ns=10 * MS)[0]) == (set(), set())
+    assert done(step(w, meta(), now=6 * MS)[0]) == ({"a"}, {1})
+
+
 def test_replayed_completion_times_override_the_link():
     w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 5 * MS})
     step(w, meta(loads={1: load("a", 2)}), now=0)
@@ -108,9 +115,9 @@ def test_a_replayed_job_the_real_worker_reported_in_its_own_step_is_reported_the
     # vLLM polls after its CPU has launched the step's copies; for a large load that can outlast the forward and
     # the copy, so the real worker reported job 1 in the step that issued it (a sync run on the RTX 4060 Ti)
     same = {1}
-    w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 0, 2: 10 * MS}, replay_same_step=lambda j: j in same)
+    w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 0, 2: 20 * MS}, replay_same_step=lambda j: j in same)
     assert done(step(w, meta(loads={1: load("a", 2)}), now=0, gpu_ns=10 * MS)[0]) == ({"a"}, {1})
-    # a job the real worker reported later keeps its logged time, behind this step's forward
+    # one it reported in the next step, which starts when this forward ends
     step(w, meta(loads={2: load("b", 2)}), now=10 * MS, gpu_ns=10 * MS)
     assert w.next_end() == 20 * MS
 
