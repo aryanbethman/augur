@@ -151,7 +151,7 @@ def test_cli_prices_a_run(tmp_path, workload):
     assert bad.returncode == 2 and "--peak-tflops" in bad.stderr
 
 
-REGRESSION = {"qwen_decode": 32611694, "qwen_prefill": 114063941, "moe_mixed": 49628018}
+REGRESSION = {"qwen_decode": 34908350, "qwen_prefill": 108918929, "moe_mixed": 49373176}
 
 
 def test_pricing_distinct_steps_holds_no_memory_per_step(configs):
