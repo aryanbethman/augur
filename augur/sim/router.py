@@ -42,6 +42,8 @@ from array import array
 from collections import Counter, defaultdict
 from typing import Protocol, Sequence
 
+import numpy as np
+
 S = 1_000_000_000  # ns per second
 TOKEN_WIDTH = 8  # the router writes a token id as 8 hex characters; max_tree_size counts characters
 VIRTUAL_NODES = 160
@@ -79,9 +81,13 @@ class _Policy:
     def route(self, call, engines: Sequence[EngineView], now_ns: int) -> int:
         self._apply_releases(now_ns)
         eid = self.choose(call, engines, now_ns)
-        self.in_flight[eid] += 1
+        self._count(eid, 1)
         self._engine_of[call.call_id] = eid
         return eid
+
+    def _count(self, eid: int, by: int) -> None:
+        """A request goes to the engine (1) or leaves it (-1). Called by: route, _apply_releases."""
+        self.in_flight[eid] += by
 
     def release(self, call, at_ns: int = 0) -> None:
         """The call's response stream ends at at_ns. Applied at the first
@@ -95,7 +101,7 @@ class _Policy:
             _, _, cid = heapq.heappop(self._releases)
             eid = self._engine_of.pop(cid, None)
             if eid is not None:
-                self.in_flight[eid] -= 1
+                self._count(eid, -1)
 
     def choose(self, call, engines: Sequence[EngineView], now_ns: int) -> int:
         raise NotImplementedError
@@ -150,7 +156,9 @@ class PowerOfTwo(_Policy):
 
 
 class CacheAware(_Policy):
-    """The vLLM Router's cache_aware policy, normal (token id) path. Calls: PrefixTree."""
+    """The vLLM Router's cache_aware policy, normal (token id) path. The router matches a prompt against every
+    engine's tree; here only against the engines that can hold it (``_best_match``), with the same choice, so that a
+    call costs about the same on 16 engines as on 16,384. Calls: PrefixTree."""
 
     needs = "completions"
 
@@ -165,21 +173,63 @@ class CacheAware(_Policy):
         self.max_tree_tokens = max_tree_size // TOKEN_WIDTH
         self.trees: dict[int, PrefixTree] = defaultdict(PrefixTree)
         self._next_eviction = self.eviction_ns
+        self._holders: dict[int, set[int]] = {}  # _mark of a prompt's start -> positions of engines sent such a one
+        self._position: dict[int, int] = {}  # engine id -> its place among the engines
+        self._loads = np.zeros(0, np.int64)  # in_flight, by position
+
+    def _count(self, eid: int, by: int) -> None:
+        super()._count(eid, by)
+        i = self._position.get(eid)
+        if i is not None:
+            self._loads[i] += by
 
     def choose(self, call, engines, now_ns):
         self._evict_due(now_ns)
+        if not self._position:
+            self._position = {e.engine_id: i for i, e in enumerate(engines)}
+            self._loads = np.zeros(len(engines), np.int64)
+        elif len(engines) != len(self._position):
+            raise ValueError("cache-aware routing needs the same engines for every call")
         key = PrefixTree.key(call.prompt_ids)
-        n = len(call.prompt_ids)
-        loads = [self.in_flight[e.engine_id] for e in engines]
-        lo, hi = min(loads), max(loads)
+        loads = self._loads
+        lo, hi = int(loads.min()), int(loads.max())
         imbalanced = hi - lo > self.balance_abs_threshold and hi > lo * self.balance_rel_threshold
-        rates = [self.trees[e.engine_id].match(key) / n if n else 0.0 for e in engines]
-        best = max(rates)
-        use_prefix = not imbalanced and best > self.cache_threshold
-        pick = min((i for i in range(len(engines)) if not use_prefix or rates[i] == best), key=lambda i: loads[i])
+        matched = [] if imbalanced else self._best_match(key, engines)
+        # argmin takes the first of equals, so ties go to the lowest position here too
+        pick = min(matched, key=lambda i: (loads[i], i)) if matched else int(loads.argmin())
         eid = engines[pick].engine_id
         self.trees[eid].insert(key, now_ns)
+        self._note(key, pick)
         return eid
+
+    def _best_match(self, key: bytes, engines) -> list[int]:
+        """Positions of the engines whose tree matches the most of key; none if that is not above cache_threshold.
+        An engine that matches m tokens was sent a prompt with the same start, so it is among the holders of key's
+        mark at every length up to m: from the longest length down, the first at which a holder really matches that
+        much has all the best ones. Holders are never removed (evicted prompts, equal marks), hence the search."""
+        n = len(key) // 8
+        if n == 0:
+            return []
+        found: dict[int, int] = {}
+        length = 1 << n.bit_length() - 1
+        while length:
+            for i in self._holders.get(_mark(key, length), ()):
+                if i not in found:
+                    found[i] = self.trees[engines[i].engine_id].match(key)
+            best = max(found.values(), default=0)
+            if best >= length:
+                return [i for i, m in found.items() if m == best] if best / n > self.cache_threshold else []
+            if length / n <= self.cache_threshold:
+                return []  # whatever is left matches less than this
+            length //= 2
+        return []
+
+    def _note(self, key: bytes, position: int) -> None:
+        """The engine at this position holds key: file it under key's mark at every power of two."""
+        length, n = 1, len(key) // 8
+        while length <= n:
+            self._holders.setdefault(_mark(key, length), set()).add(position)
+            length *= 2
 
     def _evict_due(self, now_ns: int) -> None:
         """The router evicts on a timer from its start. Passes that fell
@@ -276,6 +326,12 @@ class PrefixTree:
             else:
                 out.append(n)
         return out
+
+
+def _mark(key: bytes, length: int) -> int:
+    """Stands for the first `length` tokens of key: equal for equal starts, and seldom equal for others. The last 16 of
+    them are enough for that, and cost the same however long the prompt is. Called by: CacheAware."""
+    return hash((length, key[max(length - 16, 0) * 8:length * 8]))
 
 
 def _common_prefix(label: bytes, key: bytes, pos: int) -> int:

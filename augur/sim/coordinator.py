@@ -145,6 +145,7 @@ class Coordinator:
         # its KV has been pulled. Colocated when no engine has a kv_role.
         self.prefill_engines = [e for e in engines if e.spec.kv_role == "kv_producer"]
         self.decode_engines = [e for e in engines if e.spec.kv_role == "kv_consumer"]
+        self._engine_by_id = {e.engine_id: e for e in engines}
         self.pd = bool(self.prefill_engines)
         if self.pd and not self.decode_engines:
             raise ValueError("PD needs at least one decode engine")
@@ -221,7 +222,7 @@ class Coordinator:
 
     def _pick(self, router: Router, call: Call, engines: list[SimEngine]) -> SimEngine:
         eid = router.route(call, engines, self.now)
-        return next(e for e in engines if e.engine_id == eid)
+        return self._engine_by_id[eid]
 
     def _client_send(self, call: Call, exact: bool = True) -> None:
         """The client sends the call, once it has a slot for it (--max-concurrency). Called by: _on_arrival."""

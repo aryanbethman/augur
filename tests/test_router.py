@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 
 import pytest
 
-from augur.sim.router import ROUTERS, make_router
+from augur.sim.router import ROUTERS, CacheAware, PrefixTree, make_router
 from augur.trace.workload import Call
 
 S = 1_000_000_000  # ns per second
@@ -61,6 +61,65 @@ def test_cache_aware_balances_load_once_in_flight_counts_are_imbalanced():
     for i in range(65):  # engine 0 reaches 65 in flight: 65 - 0 > 64 and 65 > 0 * 1.5
         assert r.route(call(f"c{i}", PREFIX + [i]), FOUR, 0) == 0
     assert r.route(call("x", PREFIX + [999]), FOUR, 0) == 1
+
+
+class SearchesEveryEngine(CacheAware):
+    """The policy as the router's source reads: every engine's tree is searched for every call."""
+
+    def choose(self, call, engines, now_ns):
+        self._evict_due(now_ns)
+        key, n = PrefixTree.key(call.prompt_ids), len(call.prompt_ids)
+        loads = [self.in_flight[e.engine_id] for e in engines]
+        lo, hi = min(loads), max(loads)
+        imbalanced = hi - lo > self.balance_abs_threshold and hi > lo * self.balance_rel_threshold
+        rates = [self.trees[e.engine_id].match(key) / n if n else 0.0 for e in engines]
+        best = max(rates)
+        use_prefix = not imbalanced and best > self.cache_threshold
+        pick = min((i for i in range(len(engines)) if not use_prefix or rates[i] == best), key=lambda i: loads[i])
+        eid = engines[pick].engine_id
+        self.trees[eid].insert(key, now_ns)
+        return eid
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_cache_aware_picks_what_a_search_of_every_engine_picks(seed):
+    """Growing sessions, shared system prompts of several lengths, few distinct tokens (so windows repeat), empty
+    prompts, imbalance, and trees small enough to be evicted from."""
+    rng = random.Random(seed)
+    engines = [Engine(3 * i + 1) for i in range(rng.choice([1, 5, 23]))]
+    options = dict(cache_threshold=rng.choice([0.0, 0.3, 0.5]), balance_abs_threshold=rng.choice([2, 8, 64]),
+                   eviction_interval_s=rng.choice([20e-9, 1000e-9]), max_tree_size=8 * rng.choice([150, 600, 10**6]))
+    fast, slow = make_router("cache-aware", **options), SearchesEveryEngine(**options)
+    vocab = rng.choice([2, 5, 10_000])
+    tokens = lambda k: [rng.randrange(vocab) for _ in range(k)]  # noqa: E731
+    systems = [tokens(k) for k in (0, 1, 7, 64, 200)]
+    sessions = [rng.choice(systems) + tokens(rng.randrange(40)) for _ in range(30)]
+    open_calls = []
+    for now in range(1, 1200):
+        s = rng.randrange(len(sessions))
+        if rng.random() < 0.05:
+            sessions[s] = rng.choice(systems) + tokens(rng.randrange(40))
+        sessions[s] = sessions[s] + tokens(rng.randrange(30))
+        c = call(f"c{now}", sessions[s])
+        assert fast.route(c, engines, now) == slow.route(c, engines, now), now
+        open_calls.append(c)
+        while open_calls and rng.random() < 0.49:
+            done = open_calls.pop(rng.randrange(len(open_calls)))
+            at = now + rng.randrange(5)
+            fast.release(done, at), slow.release(done, at)
+
+
+def test_cache_aware_searches_only_engines_that_can_hold_the_prompt(monkeypatch):
+    searched = []
+    match = PrefixTree.match
+    monkeypatch.setattr(PrefixTree, "match", lambda self, key: searched.append(1) or match(self, key))
+    engines = [Engine(i) for i in range(1000)]
+    r = make_router("cache-aware")
+    prompts = {i: [7] * 10 + [1000 * i + j for j in range(100)] for i in range(1000)}  # all start alike
+    where = {i: r.route(call(f"a{i}", ids), engines, 0) for i, ids in prompts.items()}
+    assert len(set(where.values())) == 1000
+    assert all(r.route(call(f"b{i}", ids + [5]), engines, 1) == where[i] for i, ids in prompts.items())
+    assert len(searched) <= 2000  # one per call, not one per call and engine
 
 
 def test_cache_aware_counts_a_request_until_it_is_released():
