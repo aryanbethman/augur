@@ -69,12 +69,12 @@ def main():
     if tp > 1:
         ref = LLMServingSimCost(fork, a.hardware, a.model, tp=tp, cluster_config=os.path.abspath(a.cluster_config),
                                 profile_variant=a.profile_variant)
-        mine = TableCost(a.profile, **cluster_params(a.cluster_config))
+        mine = TableCost(a.profile, **cluster_params(a.cluster_config), lss_lookup=True)
     else:
         ref = LLMServingSimCost(fork, a.hardware, a.model, profile_variant=a.profile_variant)
         ref2 = LLMServingSimCost(fork, a.hardware, a.model, cpu_mem_bw_gbps=3.7, cpu_mem_latency_ns=123,
                                  profile_variant=a.profile_variant)
-        mine = TableCost(a.profile)
+        mine = TableCost(a.profile, lss_lookup=True)
 
     def accepts(s):  # shapes TableCost refuses (outside the guard's regime; MoE token counts the fork's tables lack)
         try:

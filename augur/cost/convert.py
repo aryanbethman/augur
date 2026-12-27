@@ -667,7 +667,7 @@ def compare_moe(path, cost, cluster_config=None, seed=7):
     moe = p.get("moe")
     if not moe:
         return []
-    mine = TableCost(path, **(cluster_params(cluster_config) if p["identity"]["tp"] > 1 else {}))
+    mine = TableCost(path, **(cluster_params(cluster_config) if p["identity"]["tp"] > 1 else {}), lss_lookup=True)
     names = set(moe.get("exact", {})) | set(moe.get("balanced", {}))
     if "exact" in moe:
         top = len(next(iter(moe["exact"].values())))
@@ -719,7 +719,7 @@ def spot_check_tp(path, fork, hardware, model, tp, cluster_config, n, seed, vari
         system = json.load(f)
     if {k: v for k, v in system.items() if k != "local-mem-bw"} != TEMPLATE_SYSTEM:
         raise Refused(f"ASTRA-Sim system config differs from the one the closed form was verified for: {system}")
-    mine = TableCost(path, **cluster_params(cluster_config))
+    mine = TableCost(path, **cluster_params(cluster_config), lss_lookup=True)
     bad, refused = [], 0
     for s in random_shapes(random.Random(seed), n):
         try:
@@ -742,7 +742,7 @@ def spot_check(path, fork, hardware, model, n, seed, variant=None, **cpu):
     from augur.cost.tables import TableCost
     ref = LLMServingSimCost(fork, hardware, model, cpu_mem_bw_gbps=cpu.get("bw", 256.0),
                             cpu_mem_latency_ns=cpu.get("lat", 0), profile_variant=variant)
-    mine = TableCost(path, cpu_mem_bw=cpu.get("bw", 256.0), cpu_mem_latency_ns=cpu.get("lat", 0))
+    mine = TableCost(path, cpu_mem_bw=cpu.get("bw", 256.0), cpu_mem_latency_ns=cpu.get("lat", 0), lss_lookup=True)
     from augur.cost.tables import OutsideRegime
     shapes = list(random_shapes(random.Random(seed), n))
 

@@ -26,8 +26,9 @@ The layer order, ``L`` and the table values are read from the profile file.
 * ``attention``: four-dimensional, over (prefill chunk tokens, prefill key,
   number of decodes, decode KV length).  The two table axes bracketing the
   chunk and the decode count give four corners, each a bilinear interpolation
-  over (prefill key, KV length); a missing corner uses the nearest profiled
-  (chunk, decodes) pair.  ``prefill_key`` is the query-weighted mean of
+  over (prefill key, KV length). The decode counts are those profiled beside
+  that chunk: a grid can hold more of them without a prefill. LLMServingSim takes the
+  nearest profiled (chunk, decodes) pair for a missing corner (``lss_lookup=True``).  ``prefill_key`` is the query-weighted mean of
   ``history + chunk / 2``; the decode KV length is the mean over decodes.
 * skew: with more than one decode of unequal KV length, the attention time is
   ``t_mean + alpha * (t_max - t_mean)`` where ``t_max`` is the lookup at the
@@ -199,8 +200,9 @@ CACHE_MAX = 1 << 17
 class _Attention:
     """One kernel at one decode query length: slices keyed by (chunk, decodes)."""
 
-    def __init__(self, spec):
+    def __init__(self, spec, lss_lookup: bool = False):
         axes = spec["kd_axes"]
+        self.lss_lookup = lss_lookup
         self.slices = {}
         for s in spec["slices"]:
             kd = axes[s["kd"]]
@@ -209,6 +211,8 @@ class _Attention:
         self._memo = {}  # lookup() is pure and batch shapes repeat (several layers, steps and engines share one)
         self.pc_vals = sorted({pc for pc, _ in self.pairs})
         self.nd_vals = sorted({nd for _, nd in self.pairs})
+        self.nd_of = {pc: sorted(nd for p, nd in self.pairs if p == pc) for pc in self.pc_vals}  # decode counts per chunk
+        self.mixed_pcs = [pc for pc in self.pc_vals if self.nd_of[pc][-1] > 0]
         # largest profiled value on each axis; a lookup above it extrapolates
         self.limits = {"prefill chunk tokens": self.pc_vals[-1], "decodes": self.nd_vals[-1],
                        "decode KV length": max(max(a) for a in axes),
@@ -245,6 +249,18 @@ class _Attention:
 
     def _lookup(self, prefill_chunk, prefill_key, n_decode, kv):
         kv = max(int(kv), 0)
+        if not self.lss_lookup:
+            pcs, n = self.pc_vals if n_decode <= 0 else self.mixed_pcs, max(int(n_decode), 0)
+
+            def at(pc):
+                nds = self.nd_of[pc]
+                lo, hi, t = _axis_bracket(nds, n)
+                v = self._slice(pc, nds[lo], prefill_key, kv)
+                return v + t * (self._slice(pc, nds[hi], prefill_key, kv) - v) if hi != lo else v
+
+            lo, hi, t = _axis_bracket(pcs, max(int(prefill_chunk), 0))
+            v = at(pcs[lo])
+            return max(1, int(v + t * (at(pcs[hi]) - v) if hi != lo else v))
         lo_pc, hi_pc, t_pc = _axis_bracket(self.pc_vals, max(int(prefill_chunk), 0))
         lo_nd, hi_nd, t_nd = _axis_bracket(self.nd_vals, max(int(n_decode), 0))
 
@@ -387,11 +403,12 @@ class TableCost(RingTP):
     ``npu_mem_bw`` (GB/s; default: the profile's ``hardware`` entry, else
     ``GPU_FACTS`` for its hardware).  ``shared_kv=False`` ignores the profile's
     shared-KV model (decode attention priced as if no two requests shared a block).
+    ``lss_lookup=True`` looks attention up exactly as LLMServingSim does, for comparisons with it.
     """
 
     def __init__(self, profile_path, cpu_mem_bw: float = 256.0, cpu_mem_latency_ns: int = 0,
                  link_bw: float = 16.0, link_latency_ns: int = 20_000, npu_mem_bw: float | None = None,
-                 shared_kv: bool = True):
+                 shared_kv: bool = True, lss_lookup: bool = False):
         with gzip.open(profile_path, "rt", encoding="utf-8") as f:
             p = json.load(f)
         if p.get("format_version") != FORMAT_VERSION:
@@ -425,7 +442,7 @@ class TableCost(RingTP):
         self.cpu_mem_latency_ns = cpu_mem_latency_ns
         self._dense = {n: (t["keys"], t["ns"]) for n, t in p["dense"].items()}
         self._per_seq = {n: (t["keys"], t["ns"]) for n, t in p["per_sequence"].items()}
-        self._attn = {layer: {int(q): _Attention(spec) for q, spec in by_q.items()}
+        self._attn = {layer: {int(q): _Attention(spec, lss_lookup) for q, spec in by_q.items()}
                       for layer, by_q in p["attention"].items()}
         self._skew = p["skew"]
         self._shared = p.get("shared_kv") if shared_kv else None

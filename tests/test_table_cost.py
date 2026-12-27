@@ -63,18 +63,18 @@ def test_regression_exact(name):
     if tp > 1:
         prm = d["params"]
         assert len(d["workload"]) == 1000 and len(d["random"]) == 1000
-        cost = TableCost(path, **{k: prm[k] for k in ("link_bw", "link_latency_ns", "npu_mem_bw", "cpu_mem_bw",
+        cost = TableCost(path, lss_lookup=True, **{k: prm[k] for k in ("link_bw", "link_latency_ns", "npu_mem_bw", "cpu_mem_bw",
                                                       "cpu_mem_latency_ns")})
         assert cost.tp == tp
         assert mismatches(cost, d["workload"]) == []
         assert mismatches(cost, d["random"]) == []
         return
     assert len(d["workload"]) > 1000 and len(d["random"]) >= 3000
-    cost = TableCost(path)
+    cost = TableCost(path, lss_lookup=True)
     assert mismatches(cost, d["workload"]) == []
     assert mismatches(cost, d["random"]) == []
     cv = d["cpu_variant"]
-    other = TableCost(path, cpu_mem_bw=cv["cpu_mem_bw"], cpu_mem_latency_ns=cv["cpu_mem_latency_ns"])
+    other = TableCost(path, cpu_mem_bw=cv["cpu_mem_bw"], cpu_mem_latency_ns=cv["cpu_mem_latency_ns"], lss_lookup=True)
     assert mismatches(other, cv["rows"]) == []
 
 
@@ -85,7 +85,7 @@ def test_prices_hold_when_the_caches_fill(monkeypatch):
     path = bundled_profile(d["hardware"], d["model"], 1, d.get("variant", "bf16"))
     monkeypatch.setattr(tables, "CACHE_MAX", 7)
     rows = d["workload"][:300] + d["random"][:300]
-    assert mismatches(TableCost(path), rows + rows) == []
+    assert mismatches(TableCost(path, lss_lookup=True), rows + rows) == []
 
 
 @needs_fork
@@ -319,3 +319,29 @@ def test_a_draft_length_between_profiled_ones_is_priced_on_the_line_through_them
         t1, t2, t3, t4, t6 = (cost._attention_ns("attention", *args, q) for q in (1, 2, 3, 4, 6))
         assert t1 < t2 < t4
         assert abs(t3 - (t2 + t4) / 2) <= 1 and abs(t6 - (2 * t4 - t2)) <= 1
+
+
+# ---- decode counts measured beside a prefill and alone differ -------------------------------------------------
+
+def uneven_grid():
+    """Decodes alone at 1, 64, 72, 80, 91 and 128 requests, beside a 256-token chunk only at 1, 64 and 91."""
+    from augur.cost.tables import _Attention
+    ns = lambda pc, n: [[1000 * n + 10 * pc] * 2]  # noqa: E731 - a plane: 1 us a decode, 10 ns a prefill token
+    slices = [{"pc": 0, "nd": n, "kd": 0, "kp": [0.0], "ns": ns(0, n)} for n in (1, 64, 72, 80, 91, 128)]
+    slices += [{"pc": pc, "nd": n, "kd": 0, "kp": [16.0], "ns": ns(pc, n)} for pc in (256, 512) for n in (0, 1, 64, 91)]
+    return {"kd_axes": [[512, 1024]], "slices": slices}, _Attention
+
+
+@pytest.mark.parametrize("n", [1, 64, 70, 72, 85, 91, 100, 127])
+def test_mixed_steps_interpolate_between_the_decode_counts_measured_beside_a_prefill(n):
+    """Regression (2026-12-27): a decode count measured only without a prefill took the nearest measured pair instead, so 72
+    decodes beside a chunk cost what 64 do and 127 what 91 do (real steps: up to 18 ms longer)."""
+    spec, Attention = uneven_grid()
+    assert Attention(spec).lookup(256, 16.0, n, 600) == 1000 * n + 2560
+    assert Attention(spec).lookup(384, 16.0, n, 600) == 1000 * n + 3840
+
+
+def test_llmservingsims_own_lookup_stays_available():
+    spec, Attention = uneven_grid()
+    lss = Attention(spec, lss_lookup=True)
+    assert lss.lookup(256, 16.0, 72, 600) == 64000 + 2560 and lss.lookup(256, 16.0, 127, 600) < 1000 * 110

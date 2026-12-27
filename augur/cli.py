@@ -572,7 +572,7 @@ def _cost_model(a, mdir, profile, cpu_flags):
         try:
             kw = _tp_params(a, *cpu_flags) if a.tp > 1 or a.dp > 1 else dict(cpu_mem_bw=a.cpu_mem_bw,
                                                                                cpu_mem_latency_ns=a.cpu_mem_latency_ns)
-            cost = TableCost(profile, **kw, shared_kv=not a.no_shared_kv)
+            cost = TableCost(profile, **kw, shared_kv=not a.no_shared_kv, lss_lookup=a.lss_loop_compat)
             if cost.tp != a.tp:
                 raise ValueError(f"profile {profile} is tp={cost.tp}, --tp is {a.tp}")
             return cost
