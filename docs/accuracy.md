@@ -1367,12 +1367,15 @@ With the same price the two are equally good, and on multi-turn BLIS is closer. 
 requests read the same blocks, and prices that. LLMServingSim's latency errors on the first four workloads were +2, +3, +7 and +35%.
 
 **Shared CXL memory** (`--kv-tier-shared-by N`, `--kv-tier-pool-gbps G`: N engines' caches in one pool, behind one port). Simulated only;
-the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). 16 engines, SWE-bench sessions, mean TTFT:
+the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). **The shared-pool numbers below are to be measured
+again:** until 2026-12-27 an engine with a queue on its own link also kept the pool from the other engines while the pool was
+idle (one 60 MB chunk behind 100 of another engine's: 100 ms instead of 1 ms), so with `--kv-tier-pool-gbps` they make sharing
+look worse than the model says. Private tiers do not go through that code. 16 engines, SWE-bench sessions, mean TTFT:
 - Light load, round-robin: a shared pool cuts 580-619 ms to 207-221 (hit rate 17 to 88%): any engine finds any session's KV.
   With cache-aware routing (about 142 ms) it changes nothing.
 - 25 sessions per engine, cache-aware, at 64 engines: no CXL 357 ms, private 285, shared by 16 281, shared by 64 268; p99 4.1 / 2.5 /
-  2.5 / 2.0 s. At 256 engines 341 / 275 / 272 / 284 ms. CXL cuts the mean by about 20% and the p99 by about 40%; sharing the pool adds
-  nothing consistent. (An earlier 16-engine run read as a gain from sharing, 255 against 283 ms; it does not hold at scale.)
+  2.5 / 2.0 s. At 256 engines 341 / 275 / 272 / 284 ms. Private CXL cuts the mean by about 20% and the p99 by about 40%. Whether
+  sharing the pool adds to that is open until the runs are repeated.
 - 50 per engine: the CPU cache in front of it decides. At 4 / 16 / 32 GiB of CPU cache, CXL takes 19.2 / 15.0 / 10.2 s to
   14.6 / 10.1 / 10.1 s. The pool's size (32 to 128 GiB) makes no difference.
 

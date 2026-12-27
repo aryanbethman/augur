@@ -118,6 +118,29 @@ def test_the_pools_bandwidth_is_shared_and_each_link_is_its_own():
     assert [a[0]._jobs[0].end_ns, b[0]._jobs[0].end_ns] == [205_000, 405_000]
 
 
+def test_an_engine_waits_for_the_pool_not_for_another_engines_link():
+    """a's own link is booked for 8 chunks (105 us each) and the pool moves each in 25 us: b's chunk goes in the first gap."""
+    a, b = pool_of(engines=2, capacity=16, pool_gbps=40.0)
+    for i in range(8):
+        store(a, [f"a{i}"], 0)
+    store(b, ["b"], 0)
+    a[0].pool.advance(0)
+    assert [j.end_ns for j in a[0]._jobs] == [105_000 * (i + 1) for i in range(8)]
+    assert b[0]._jobs[0].end_ns == 25_000 + 105_000
+
+
+def test_the_pool_never_moves_more_than_its_bandwidth():
+    engines = pool_of(engines=4, capacity=64, pool_gbps=20.0)  # half of the four links together; a chunk holds it for 50 us
+    for i in range(40):
+        store(engines[i * 7 % 4], [f"k{i}"], i * 3_000)
+    engines[0][0].pool.advance(120_000)
+    starts = sorted(j.start_ns for e in engines for j in e[0]._jobs)
+    assert len(starts) == 40 and all(t - s >= 50_000 for s, t in zip(starts, starts[1:]))
+    for e in engines:  # and an engine's own link one transfer at a time
+        jobs = e[0]._jobs
+        assert all(y.start_ns >= x.end_ns for x, y in zip(jobs, jobs[1:]))
+
+
 # ---- whole runs -----------------------------------------------------------------
 
 TIER = ["--kv-offload-gib", "0.3", "--kv-offload-tier", "cxl:2:30:250", "--router", "round-robin"]

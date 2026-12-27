@@ -24,6 +24,7 @@ schedules, the step's outputs landing while vLLM applies them).
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import heapq
 import itertools
@@ -300,8 +301,9 @@ class MemoryPool:
     is ahead of what other engines have done by then. They wait in ``_stores`` and take effect in the order of their
     times, once every engine is that far (``advance``), so no engine sees or evicts anything early.
 
-    Bandwidth: transfers in one direction are served in order, each holding the pool for bytes / ``gbps``; a transfer
-    also takes its engine's own link. Called by: SharedMemoryTier."""
+    Bandwidth: the pool serves one transfer at a time in each direction, for bytes / ``gbps``. A transfer starts once its
+    engine's own link is free, in the first gap the pool has from then on: an engine with a queue on its link does not
+    keep the pool from the others. Called by: SharedMemoryTier."""
 
     def __init__(self, capacity: int, chunk_bytes: int, gbps: float | None) -> None:
         self.capacity, self.chunk_bytes, self.gbps = capacity, chunk_bytes, gbps
@@ -309,7 +311,7 @@ class MemoryPool:
         self._read_until: dict[OffloadKey, int] = {}  # chunk -> when the last read of it ends: not evicted before
         self._stores: list = []  # heap of (time, order, tier, job)
         self._order = itertools.count()
-        self._free = {"w": 0, "r": 0}  # when the pool has served what was asked of it so far
+        self._busy: dict[str, list[tuple[int, int]]] = {"w": [], "r": []}  # when the pool is moving bytes, in order
         self.written = self.already_there = self.read = self.evicted = self.dropped = 0  # chunks
 
     def holds(self, key: OffloadKey, now: int) -> bool:
@@ -332,6 +334,8 @@ class MemoryPool:
             for k in job.keys:
                 self._ready[k] = job.end_ns
             job.applied = True
+        for busy in self._busy.values():  # nothing can start before now any more
+            del busy[:bisect.bisect_right(busy, now, key=lambda b: b[1])]
 
     def load(self, tier: "SharedMemoryTier", job: _Job, now: int) -> None:
         """Read the job's chunks that are there."""
@@ -344,17 +348,27 @@ class MemoryPool:
             self._read_until[k] = max(self._read_until.get(k, 0), job.end_ns)
             self._ready.move_to_end(k)
 
+    def _slot(self, way: str, at: int, served: int) -> int:
+        """Take the first ``served`` ns from ``at`` on in which the pool is idle; when they start. Called by: move."""
+        busy = self._busy[way]
+        i = bisect.bisect_right(busy, at, key=lambda b: b[1])
+        while i < len(busy) and busy[i][0] - at < served:
+            at = max(at, busy[i][1])
+            i += 1
+        busy.insert(i, (at, at + served))
+        return at
+
     def move(self, tier: "SharedMemoryTier", job: _Job, way: str, at: int) -> None:
-        """Time the job's transfer: behind its engine's earlier ones and the pool's."""
+        """Time the job's transfer: behind its engine's earlier ones, when the pool has room for it."""
         job.nbytes = len(job.keys) * self.chunk_bytes
         job.start_ns = job.end_ns = at
         if not job.keys:
             return
         lane = tier._writes if way == "w" else tier._reads
-        start = max(at, lane.free_ns, self._free[way])
+        start = max(at, lane.free_ns)
         served = 0 if self.gbps is None else int(job.nbytes / self.gbps)
         if served:
-            self._free[way] = start + served
+            start = self._slot(way, start, served)
         job.start_ns = start
         job.end_ns = lane.free_ns = start + max(tier.link.transfer_ns(job.nbytes), tier.link.latency_ns + served)
 
