@@ -15,6 +15,7 @@ stage from its CSVs):
            --max-kv tokens of KV and --max-batch-tokens tokens per step (skew excluded: next stage)
   skew     the fork's attention skew sweep (heterogeneous decode batches); --no-skew leaves it out
   shared   how much faster decodes run when they read the same cached KV (augur.profile_shared; under a minute).
+  decode   decode steps as vLLM runs them: padded batches, requests of unequal context (augur.profile_decode; minutes).
            Without it a workload with prefix caching is priced too slow: Qwen3-4B multi-turn chat by about 11%
   convert  augur.cost.convert, with its self-check, into augur/profiles/<hardware>/<model>/<variant>-tp<N>.json.gz;
            the measured environment and memory numbers go into the profile's provenance
@@ -44,7 +45,7 @@ from pathlib import Path
 from augur.cost.profiles import default_fork
 from augur.cost.tables import PROFILE_DIR
 
-STAGES = ("check", "memory", "layers", "skew", "shared", "convert")
+STAGES = ("check", "memory", "layers", "skew", "shared", "decode", "convert")
 SQRT2 = 1.4142135623730951
 
 # Cluster parameters of the self-check at TP>1 (the fork's cluster config): link, GPU memory, GPU memory
@@ -441,7 +442,7 @@ def run(a, stages: list[str], work: Path) -> int:
 
     gpus = []
     config_path = fork_config_path(a.fork, a.model)
-    if "check" in stages or any(s in stages for s in ("layers", "skew", "shared", "memory", "convert")):
+    if "check" in stages or any(s in stages for s in ("layers", "skew", "shared", "decode", "memory", "convert")):
         if not Path(a.fork, "profiler", "__main__.py").is_file():
             raise ProfileError(f"{a.fork} is not an LLMServingSim checkout with a profiler (--fork / AUGUR_FORK)")
         config_path, how = ensure_config(a.fork, a.model, a.allow_download, dry)
@@ -484,12 +485,13 @@ def run(a, stages: list[str], work: Path) -> int:
         steps.append(("layers", profiler_command(a)))
     if "skew" in stages:
         steps.append(("skew", profiler_command(a, only_skew=True)))
-    if "shared" in stages:
-        cmd = shared_command(a, json.loads(config_path.read_text()) if config_path.is_file() else {}, work / "shared.csv")
-        if cmd:
-            steps.append(("shared", cmd))
-        else:
-            print("[shared] skipped: the config names no attention heads")
+    for stage, command, name in (("shared", shared_command, "shared.csv"), ("decode", decode_command, "decode.json")):
+        if stage in stages:
+            cmd = command(a, json.loads(config_path.read_text()) if config_path.is_file() else {}, work / name)
+            if cmd:
+                steps.append((stage, cmd))
+            else:
+                print(f"[{stage}] skipped: the config names no attention heads")
     out = output_path(a, variant)
     cluster_path = Path(a.cluster_config) if a.cluster_config else work / "cluster.json"
     mem_json = work / f"memory-tp{a.tp}.json"
@@ -508,10 +510,10 @@ def run(a, stages: list[str], work: Path) -> int:
             if stage == "convert":
                 print(f"    output {out}" + ("" if a.variant else " (variant name assumed bf16 until the profiler has run)"))
             continue
-        if stage in ("layers", "skew", "shared"):
+        if stage in ("layers", "skew", "shared", "decode"):
             work.mkdir(parents=True, exist_ok=True)
             t0 = time.time()
-            _run(cmd, "." if stage == "shared" else a.fork, env, work / f"{stage}.log")
+            _run(cmd, "." if stage in ("shared", "decode") else a.fork, env, work / f"{stage}.log")
             state.finish(stage, cmd, seconds=round(time.time() - t0))
         elif stage == "memory":
             _memory(a, gpus, work, cmd, spec_path, mem_json, env, state)
@@ -579,14 +581,26 @@ def provenance(a, gpus, mem_json: Path, work: Path) -> dict:
     return prov
 
 
-def shared_command(a, cfg: dict, shots: Path) -> list[str] | None:
-    """The shared-KV measurement with one rank's share of the model's heads; None if config.json names no heads."""
+def _heads(a, cfg: dict) -> list[str] | None:
+    """Flags for one rank's share of the model's heads; None if config.json names none."""
     q = cfg.get("num_attention_heads")
     if not q:
         return None
     kv, dim = cfg.get("num_key_value_heads") or q, cfg.get("head_dim") or cfg["hidden_size"] // q
-    return [a.python, "-m", "augur.profile_shared", "measure", "--grid", "all", "--out", str(shots),
-            "--q-heads", str(max(1, q // a.tp)), "--kv-heads", str(max(1, kv // a.tp)), "--head-dim", str(dim)]
+    return ["--q-heads", str(max(1, q // a.tp)), "--kv-heads", str(max(1, kv // a.tp)), "--head-dim", str(dim)]
+
+
+def shared_command(a, cfg: dict, shots: Path) -> list[str] | None:
+    """The shared-KV measurement; None if config.json names no heads."""
+    heads = _heads(a, cfg)
+    return heads and [a.python, "-m", "augur.profile_shared", "measure", "--grid", "all", "--out", str(shots), *heads]
+
+
+def decode_command(a, cfg: dict, shots: Path) -> list[str] | None:
+    """The measurement of decode steps as they run; None if config.json names no heads."""
+    heads = _heads(a, cfg)
+    return heads and [a.python, "-m", "augur.profile_decode", "measure", "--out", str(shots), "--max-kv", str(a.max_kv),
+                      "--max-num-seqs", str(a.max_num_seqs), *heads]
 
 
 def _convert(a, gpus, work, cmd, out, cluster_path, mem_json, prov_path, env, state, variant) -> None:
@@ -595,9 +609,10 @@ def _convert(a, gpus, work, cmd, out, cluster_path, mem_json, prov_path, env, st
         cluster_path.write_text(json.dumps(cluster_config(a), indent=2))
     prov_path.write_text(json.dumps(provenance(a, gpus, mem_json, work), indent=1, sort_keys=True))
     _run(cmd, ".", env, work / "convert.log")  # exit code != 0 when the self-check finds a mismatch
-    shots = work / "shared.csv"
-    if (work / "shared.done.json").is_file() and shots.is_file():
-        _run([a.python, "-m", "augur.profile_shared", "fit", str(shots), "--profile", str(out)], ".", env, work / "convert.log")
+    for stage, name in (("shared", "shared.csv"), ("decode", "decode.json")):
+        if (work / f"{stage}.done.json").is_file() and (work / name).is_file():
+            _run([a.python, "-m", f"augur.profile_{stage}", "fit", str(work / name), "--profile", str(out)], ".", env,
+                 work / "convert.log")
     state.finish("convert", cmd, output=str(out))
 
 

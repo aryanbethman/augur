@@ -145,6 +145,12 @@ def test_shared_stage_measures_one_ranks_heads_and_ends_up_in_the_profile(tmp_pa
     work.finish("shared", cmd)
     convert()
     assert ran[-1][2:] == ["augur.profile_shared", "fit", str(tmp_path / "shared.csv"), "--profile", str(out)]
+    cmd = P.decode_command(a, cfg, tmp_path / "decode.json")
+    assert cmd[cmd.index("--q-heads") + 1:] == ["20", "--kv-heads", "2", "--head-dim", "102"]
+    (tmp_path / "decode.json").write_text("")
+    work.finish("decode", cmd)
+    convert()
+    assert ran[-1][2:] == ["augur.profile_decode", "fit", str(tmp_path / "decode.json"), "--profile", str(out)]
 
 
 def test_all_shared_grids_at_once():
@@ -170,7 +176,7 @@ def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
                  "--work-dir", str(tmp_path / "w")])
     out = capsys.readouterr().out
     assert rc == 0 and "dry run: nothing executed" in out
-    for word in ("[memory] would run", "[layers] would run", "[skew] would run", "[shared] would run", "[convert] would run",
+    for word in ("[memory] would run", "[layers] would run", "[skew] would run", "[shared] would run", "[decode] would run", "[convert] would run",
                  "--attention-max-kv 32768", "--tp 1,4", "bf16-tp4.json.gz"):
         assert word in out
     assert not (tmp_path / "w").exists()

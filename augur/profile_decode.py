@@ -60,11 +60,13 @@ def mixes(max_num_seqs: int, max_kv: int, max_total: int, per_count: int = 60, s
     return [m for m in out if sum(-(-k // BLOCK) for k in m) * BLOCK <= max_total]
 
 
-def measure(out: Path, max_kv: int, max_num_seqs: int, max_total: int, heads: tuple[int, int, int]) -> None:
+def measure(out: Path, max_kv: int, max_num_seqs: int, max_total: int | None, heads: tuple[int, int, int]) -> None:
     import torch
     from vllm.vllm_flash_attn import flash_attn_varlen_func
 
     hq, hkv, dim = heads
+    if max_total is None:
+        max_total = min(32 * max_kv, int(0.6 * torch.cuda.mem_get_info(0)[0] / (ROTATE * 4 * hkv * dim)))  # K and V, 2 bytes each
     dev, nblocks = "cuda:0", 1 + max_total // BLOCK
     torch.manual_seed(0)
     caches = [tuple(torch.randn(nblocks, BLOCK, hkv, dim, device=dev, dtype=torch.bfloat16) for _ in range(2))
@@ -155,7 +157,8 @@ def main() -> None:
     p.add_argument("--out", type=Path)
     p.add_argument("--max-kv", type=int, default=24574)
     p.add_argument("--max-num-seqs", type=int, default=128)
-    p.add_argument("--max-total", type=int, default=120000, help="most KV tokens in a batch")
+    p.add_argument("--max-total", type=int, default=None,
+                   help="most KV tokens in a batch (default: what 60%% of the free GPU memory holds four times, at most 32 x --max-kv)")
     p.add_argument("--q-heads", type=int, default=16)
     p.add_argument("--kv-heads", type=int, default=8)
     p.add_argument("--head-dim", type=int, default=128)
@@ -163,13 +166,12 @@ def main() -> None:
     if a.what == "fit":
         if not (a.data and a.profile):
             p.error("fit needs measure's output and --profile")
-        data = json.loads(a.data.read_text())
+        data = json.loads(gzip.decompress(a.data.read_bytes()) if a.data.suffix == ".gz" else a.data.read_text())
         store(a.profile, fit(data, json.loads(gzip.decompress(a.profile.read_bytes()))), data)
         return
     if not a.out:
         p.error("measure needs --out")
     measure(a.out, a.max_kv, a.max_num_seqs, a.max_total, (a.q_heads, a.kv_heads, a.head_dim))
-    print("DECODEDONE")
 
 
 if __name__ == "__main__":

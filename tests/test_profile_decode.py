@@ -36,3 +36,13 @@ def test_fit_recovers_the_weights():
     assert entry["counts"] == [1, 2, 4, 8]
     for w in entry["uneven"][2:]:
         assert w == pytest.approx([0.2, 0.5], abs=0.01)
+
+
+def test_the_shipped_profile_is_what_its_shots_give():
+    from augur.profile_shared import fit as shared_fit, read_shots
+    path = bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B")
+    p = json.loads(gzip.decompress(path.read_bytes()))
+    shots = json.loads(gzip.decompress((path.parent / "decode-shots" / "decode.json.gz").read_bytes()))
+    assert fit(shots, p) == p["decode_attention"]
+    shared = shared_fit(read_shots(path.parent / "shared-kv-shots" / f"{g}.csv" for g in ("main", "second", "third", "long")))
+    assert {k: shared[k] for k in p["shared_kv"]} == p["shared_kv"]

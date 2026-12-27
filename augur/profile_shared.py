@@ -15,7 +15,10 @@ are the same blocks and whose remaining tokens are private; ``P = 0`` is the pro
 rotate between calls, so another layer's traffic has evicted the L2 by the time a layer is visited again, as in a
 real forward pass.  The model's head sizes are ``--q-heads/--kv-heads/--head-dim`` (default Qwen3-1.7B: 16/8/128).
 ``fit`` fits  ``t / t_private = min(1, (u**p + c(nd)**p) ** (1/p))``  with ``u`` = distinct KV tokens / total KV
-tokens, one ``c`` per batch size on an axis of powers of two (read linearly in between), and one ``p``; with
+tokens, one ``c`` per batch size on an axis of powers of two (read linearly in between), and one ``p``, to contexts
+below 8,192 tokens. Longer ones (grid ``long``) save in proportion, ``1 - s * (1 - u)``, with a slope ``s`` for every
+batch size and length; up to 7 decodes only layouts with one common prefix count, as with more groups the kernel runs
+requests of different groups side by side and saves next to nothing. ``measure`` pads batches as vLLM does. With
 ``--profile`` it stores the result as the profile's ``shared_kv`` entry and records the measurement in its provenance
 (the tables are left as they are).  Run ``measure`` under the GPU lock of a shared host.
 """
@@ -32,7 +35,10 @@ import statistics
 import sys
 from pathlib import Path
 
+from augur.profile_decode import padded
+
 BLOCK = 16
+LONG = 8192  # tokens of context from which the savings follow the slopes
 ROTATE = 4  # caches visited in turn: enough traffic between two visits to one layer to flush the L2
 ND_AXIS = [2, 4, 8, 16, 32, 64, 128]
 GRIDS = {  # (decodes, KV lengths, groups, shared fractions)
@@ -120,7 +126,7 @@ def measure(out: Path, grid: str, heads: tuple[int, int, int]) -> None:
         f.write("nd,kv,G,P,ns_per_layer\n")
         for nd, kv, g, p in cases(grid):
             try:
-                ns = time_shot(nd, kv, g, p, heads)
+                ns = time_shot(nd, kv, g, p, heads, rows=padded(nd))
             except torch.cuda.OutOfMemoryError:  # a private batch too big for this GPU: no row
                 torch.cuda.empty_cache()
                 continue
@@ -163,12 +169,26 @@ def _node(nd: int) -> int:
     return min(ND_AXIS, key=lambda a: abs(math.log2(a) - math.log2(nd)))
 
 
+def long_slopes(rows) -> dict | None:
+    """``{"nd": [...], "slope": [[KV lengths, slopes], ...]}`` from the shots of ``LONG`` tokens and more, by least squares
+    through zero savings at nothing shared; None without such shots. Called by: fit."""
+    xy: dict[int, dict[int, list]] = {}
+    for kv in sorted({r["kv"] for r in rows if r["kv"] >= LONG}):
+        for nd, u, rel in relative_times([r for r in rows if r["kv"] == kv and (r["G"] == 1 or r["nd"] >= 8)]):
+            xy.setdefault(nd, {}).setdefault(kv, []).append((1 - u, 1 - rel))
+    if not xy:
+        return None
+    slope = lambda pts: round(max(0.0, sum(a * b for a, b in pts) / sum(a * a for a, _ in pts)), 4)
+    return {"nd": sorted(xy), "slope": [[list(xy[n]), [slope(p) for p in xy[n].values()]] for n in sorted(xy)]}
+
+
 def fit(rows, exponents=tuple(1.5 + 0.25 * i for i in range(27))) -> dict:
     """Fit ``min(1, (u**p + c**p) ** (1/p))`` to ``relative_times``: the exponent ``p`` and a floor ``c`` per axis
     point (grid search, least squares; shots go to the nearest axis point in log nd)."""
     import numpy as np
 
-    data = relative_times(rows)
+    long = long_slopes(rows)
+    data = relative_times([r for r in rows if r["kv"] < LONG])
     if not data:
         raise ValueError("no shot with shared blocks and a private reference")
     nd = np.array([d[0] for d in data])
@@ -197,7 +217,7 @@ def fit(rows, exponents=tuple(1.5 + 0.25 * i for i in range(27))) -> dict:
     cs = [c for _, c in known]
     pred = np.minimum(1.0, (u ** p + np.interp(nd, axis, cs) ** p) ** (1.0 / p))
     err = np.abs(pred - rel)
-    return {"p": p, "nd": axis, "floor": cs,
+    return {"p": p, "nd": axis, "floor": cs, **({"long": long} if long else {}),
             "shots": int(len(data)), "rmse": round(float(np.sqrt(((pred - rel) ** 2).mean())), 4),
             "mean_abs_err": round(float(err.mean()), 4), "max_abs_err": round(float(err.max()), 4)}
 
@@ -206,10 +226,10 @@ def apply(profile: Path, result: dict, shots: list[Path], metas: list[dict]) -> 
     """Store ``result`` as the profile's ``shared_kv`` entry and note the measurement in its provenance."""
     with gzip.open(profile, "rt", encoding="utf-8") as f:
         p = json.load(f)
-    p["shared_kv"] = {"p": result["p"], "nd": result["nd"], "floor": result["floor"]}
+    p["shared_kv"] = {k: result[k] for k in ("p", "nd", "floor", "long") if k in result}
     p.setdefault("provenance", {})["shared_kv"] = {
         "what": "decode attention with requests sharing KV blocks, relative to the same batch on private blocks: "
-                "t / t_private = min(1, (u**p + c(nd)**p) ** (1/p)), u = distinct / total KV tokens "
+                "t / t_private = min(1, (u**p + c(nd)**p) ** (1/p)), u = distinct / total KV tokens; from 8,192 tokens of context 1 - slope * (1 - u) "
                 "(augur.profile_shared). The attention, dense, per-sequence and skew tables are not changed.",
         "fit": {k: result[k] for k in ("shots", "rmse", "mean_abs_err", "max_abs_err")},
         "measured": metas,

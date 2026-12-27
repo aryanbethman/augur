@@ -1,0 +1,14 @@
+{
+ "at": "2026-12-27T07:54:00+00:00",
+ "gpu": "NVIDIA GeForce RTX 4060 Ti",
+ "grid": "long",
+ "heads": [
+  16,
+  8,
+  128
+ ],
+ "padded": true,
+ "rotating_caches": 4,
+ "torch": "2.14.0+cu130",
+ "vllm": "0.33.0"
+}
