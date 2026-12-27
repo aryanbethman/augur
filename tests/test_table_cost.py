@@ -88,13 +88,24 @@ def test_prices_hold_when_the_caches_fill(monkeypatch):
     assert mismatches(TableCost(path, lss_lookup=True), rows + rows) == []
 
 
+def fork_has(path, d):
+    """Whether the fork's attention.csv is the one the profile was made from."""
+    src = json.loads(gzip.decompress(path.read_bytes()))["provenance"]["source_sha256"]["attention.csv"]
+    csv = os.path.join(FORK, "profiler", "perf", d["hardware"], d["model"], d.get("variant", "bf16"), "tp1", "attention.csv")
+    with open(csv, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest() == src
+
+
 @needs_fork
 @pytest.mark.parametrize("name", TP1_FILES)
 def test_live_against_fork(name):
     from augur.cost.llmservingsim import LLMServingSimCost
     d = load(name)
     ref = LLMServingSimCost(FORK, d["hardware"], d["model"])
-    cost = TableCost(bundled_profile(d["hardware"], d["model"]))
+    path = bundled_profile(d["hardware"], d["model"])
+    if not fork_has(path, d):
+        pytest.skip("this checkout of the fork has older measurements than the profile")
+    cost = TableCost(path, lss_lookup=True)
     shapes = list(random_shapes(random.Random(987654321), 3000))
 
     def price(c, s):  # a MoE step beyond the fork's component tables (2048 tokens): the fork raises, the table refuses
@@ -113,7 +124,7 @@ def test_live_against_fork_tp2():
     from augur.cost.llmservingsim import LLMServingSimCost
     ref = LLMServingSimCost(FORK, "RTXPRO6000", "meta-llama/Llama-3.1-8B", tp=2, cluster_config=TP2_CONFIG)
     cost = TableCost(bundled_profile("RTXPRO6000", "meta-llama/Llama-3.1-8B", 2), link_bw=16, link_latency_ns=20000,
-                     npu_mem_bw=1597, cpu_mem_bw=256, cpu_mem_latency_ns=0)
+                     npu_mem_bw=1597, cpu_mem_bw=256, cpu_mem_latency_ns=0, lss_lookup=True)
     shapes = list(random_shapes(random.Random(424242), 150))
     bad = [(s, ref.step_ns(s), cost.step_ns(s)) for s in shapes]
     assert [b for b in bad if b[1] != b[2]] == []
@@ -126,7 +137,7 @@ def test_whole_run_is_identical_tp2(tmp_path):
     for cost in ("tables", "llmservingsim"):
         out[cost] = tmp_path / f"{cost}.csv"
         subprocess.run([sys.executable, "-m", "augur.cli", "--block-size", "16", "--cost", cost, "--hardware", "RTXPRO6000",
-                        "--model", "meta-llama/Llama-3.1-8B", "--tp", "2", "--hbm-gb", "96",
+                        "--lss-loop-compat", "--model", "meta-llama/Llama-3.1-8B", "--tp", "2", "--hbm-gb", "96",
                         "--lss-cluster-config", TP2_CONFIG, "--max-num-seqs", "128", "--max-num-batched-tokens", "2048",
                         "--workload", os.path.join(FORK, "workloads", "sharegpt-llama-3.1-8b-300-sps10.jsonl"),
                         "--num-entries", "80", "--quiet", "--output", str(out[cost])],
@@ -141,10 +152,10 @@ def test_whole_run_is_identical(tmp_path):
     out = {}
     for cost in ("tables", "llmservingsim"):
         out[cost] = tmp_path / f"{cost}.csv"
-        subprocess.run([sys.executable, "-m", "augur.cli", "--block-size", "16", "--cost", cost, "--hardware", "RTX4060Ti",
-                        "--model", "Qwen/Qwen3-1.7B", "--num-gpu-blocks", "1200", "--max-model-len", "8192",
+        subprocess.run([sys.executable, "-m", "augur.cli", "--block-size", "16", "--cost", cost, "--hardware", "RTXPRO6000",
+                        "--lss-loop-compat", "--model", "meta-llama/Llama-3.1-8B", "--num-gpu-blocks", "1200", "--max-model-len", "8192",
                         "--max-num-seqs", "32", "--max-num-batched-tokens", "1024", "--no-recorded-outputs",
-                        "--workload", os.path.join(FORK, "workloads", "sharegpt-qwen3-32b-300-sps10.jsonl"),
+                        "--workload", os.path.join(FORK, "workloads", "sharegpt-llama-3.1-8b-300-sps10.jsonl"),
                         "--num-entries", "80", "--quiet", "--output", str(out[cost])],
                        check=True, env=dict(os.environ, VLLM_LOGGING_LEVEL="WARNING"),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -345,3 +356,46 @@ def test_llmservingsims_own_lookup_stays_available():
     spec, Attention = uneven_grid()
     lss = Attention(spec, lss_lookup=True)
     assert lss.lookup(256, 16.0, 72, 600) == 64000 + 2560 and lss.lookup(256, 16.0, 127, 600) < 1000 * 110
+
+
+def _decodes(*kv, shared=0):
+    return StepShape(seqs=tuple(SeqWork(num_new=1, num_computed_before=k, is_decode=True, shared_kv=shared * (i > 0))
+                                for i, k in enumerate(kv)))
+
+
+def _with(tmp_path, name, **entries):
+    p = json.loads(gzip.decompress(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B").read_bytes()))
+    p.pop("decode_attention", None)
+    p["shared_kv"].pop("long", None)
+    p.update({k: v for k, v in entries.items() if k != "long"})
+    if "long" in entries:
+        p["shared_kv"]["long"] = entries["long"]
+    out = tmp_path / f"{name}.json.gz"
+    out.write_bytes(gzip.compress(json.dumps(p).encode()))
+    return p, out
+
+
+def test_decodes_alone_are_priced_from_their_own_table(tmp_path):
+    entry = {"counts": [1, 2, 4], "ns": [[[0, 1000], [100, 1100]], [[0, 1000], [200, 2200]], [[0, 1000], [400, 4400]]],
+             "uneven": [[0, 0], [0.5, 1.0], [0.0, 0.0]]}
+    p, path = _with(tmp_path, "d", decode_attention=entry)
+    cost, layer = TableCost(path), next(iter(p["attention"]))
+    at = lambda *kv: cost._pricer(cost._batch_key(_decodes(*kv)), len(kv), len(kv))(layer)
+    assert at(500) == 600 and at(500, 500) == 1200 and at(500, 500, 500) == 1800  # three: half way between two and four
+    # uneven: + 0.5 * (E(max) - E(mean)) + 1.0 * (the longer half's 800 of 1,000 tokens less an even 500, a share of 0.3) * E(mean)
+    assert at(200, 800) == round(1200 + 0.5 * (1800 - 1200) + 0.3 * 1200)
+    mixed = StepShape(seqs=_decodes(500, 500).seqs + (SeqWork(num_new=64, num_computed_before=0, is_decode=False),))
+    assert cost.step_ns(mixed) == TableCost(_with(tmp_path, "plain")[1]).step_ns(mixed)  # a prefill beside them: as before
+    assert TableCost(path, lss_lookup=True).step_ns(_decodes(500, 500)) == TableCost(_with(tmp_path, "p2")[1], lss_lookup=True).step_ns(_decodes(500, 500))
+
+
+def test_long_contexts_share_with_their_own_slope(tmp_path):
+    long = {"nd": [2, 4], "slope": [[[8192, 16384], [0.6, 0.0]], [[8192], [0.6]]]}
+    cost = TableCost(_with(tmp_path, "l", long=long)[1])
+    short = TableCost(_with(tmp_path, "s")[1])
+    assert cost._shared_scale(2, 2 * 4096, 2048) == short._shared_scale(2, 2 * 4096, 2048)
+    assert cost._shared_scale(2, 2 * 8192, 8192) == pytest.approx(1 - 0.6 * 0.5)
+    assert cost._shared_scale(2, 2 * 16384, 16384) == 1.0
+    assert cost._shared_scale(4, 4 * 16384, 32768) == pytest.approx(1 - 0.6 * 0.5)
+    mid = cost._shared_scale(2, 2 * 6000, 6000)
+    assert min(short._shared_scale(2, 12000, 6000), 0.7) <= mid <= max(short._shared_scale(2, 12000, 6000), 0.7)

@@ -41,6 +41,7 @@ def real_steps(events, chains=None):
     async_run = is_async(events)
     computed: dict[str, int] = {}
     prompt = {e["rid"]: e["prompt"] for e in events if e["ev"] == "add"}
+    known = dict(prompt)  # prompt and answer tokens so far
     out = []
     prev_finish = None
     for s, u in steps(events):
@@ -49,9 +50,10 @@ def real_steps(events, chains=None):
         for rid in s["new"]:
             if rid in s["tok"]:
                 computed[rid] = s["new"][rid]
-        # A decode step is a request past its prompt: 1 token, or 1 + drafts under speculative decoding (where
-        # only the emitted tokens, accepted drafts + 1, enter the KV cache; rejected drafts do not).
-        decode = {rid: computed.get(rid, 0) >= prompt.get(rid, 0) and emitted.get(rid, 0) >= 1
+        # A decode step is a request with all but its newest token computed: 1 token, or 1 + drafts under speculative
+        # decoding (where only the emitted tokens, accepted drafts + 1, enter the KV cache; rejected drafts do not).
+        # A preempted request that recomputes its last few tokens has more than one left.
+        decode = {rid: computed.get(rid, 0) >= max(prompt.get(rid, 0), known.get(rid, 0) - 1) and emitted.get(rid, 0) >= 1
                   and (n == 1 or n <= 1 + MAX_DRAFTS) for rid, n in s["tok"].items()}
         shared = shared_tokens([(rid, chains.get(call_id(rid), ()), computed.get(rid, 0)) for rid, n in s["tok"].items()
                                 if decode[rid] or n == 1]) if chains else {}
@@ -60,6 +62,8 @@ def real_steps(events, chains=None):
             seqs.append(SeqWork(num_new=n, num_computed_before=before, is_decode=decode[rid] or n == 1,
                                 shared_kv=shared.get(rid, 0)))
             computed[rid] = before + (emitted[rid] if decode[rid] and n > 1 else n)
+        for rid, n in emitted.items():
+            known[rid] = known.get(rid, 0) + n
         for rid in s["pre"]:
             computed[rid] = 0
         start = max(s["t"], prev_finish) if async_run and prev_finish is not None else s["t"]
