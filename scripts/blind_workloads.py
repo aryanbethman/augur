@@ -1,6 +1,6 @@
 """Workloads for a blind accuracy test: made from nothing augur was fitted on, so predict first, then run for real.
 
-    python scripts/blind_workloads.py OUTDIR [--set 1|2|3] [--seed N]
+    python scripts/blind_workloads.py OUTDIR [--set 1|2|3|4] [--seed N]
 
 chat_light / chat_heavy  lognormal prompts and answers, Poisson arrivals below / above what one RTX 4060 Ti serves
 longdoc                  3,000-7,500-token prompts with short answers
@@ -11,6 +11,7 @@ Set 3 has other seeds and loads again, and
 agents                   coding-agent sessions: one of two long system prompts, 8-25 calls that append a tool's output each, short
                          waits, and now and then a compaction that keeps the system prompt and the newest part
 docs_and_chat            long documents and chat requests side by side
+Set 4 is these kinds again with other seeds and loads.
 All fit --max-model-len 8192.
 """
 
@@ -106,7 +107,7 @@ def docs_and_chat(rng, n: int, rate: float) -> list[dict]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out")
-    p.add_argument("--set", type=int, default=1, choices=[1, 2, 3])
+    p.add_argument("--set", type=int, default=1, choices=[1, 2, 3, 4])
     p.add_argument("--seed", type=int, default=None)
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -114,8 +115,10 @@ def main() -> None:
             {"chat_mid": (chat, 400, 3.2), "longdoc_fast": (longdoc, 180, 1.1), "multiturn_busy": (multiturn, 110, 1.1),
              "bursts": (bursts, 400, 7.0)},
             {"agents": (agents, 45, 0.35), "docs_and_chat": (docs_and_chat, 300, 2.0), "surge": (chat, 420, 6.0),
-             "bursts_close": (bursts, 400, 4.5)}][a.set - 1]
-    seed = a.seed if a.seed is not None else (20261226, 777000, 31337000)[a.set - 1]
+             "bursts_close": (bursts, 400, 4.5)},
+            {"agents_busy": (agents, 45, 0.5), "docs_and_chat_busy": (docs_and_chat, 280, 2.3), "surge_long": (chat, 480, 5.3),
+             "longdoc_mid": (longdoc, 160, 0.95)}][a.set - 1]
+    seed = a.seed if a.seed is not None else (20261226, 777000, 31337000, 4242000)[a.set - 1]
     for i, (name, (f, n, rate)) in enumerate(made.items()):
         with open(os.path.join(a.out, f"{name}.jsonl"), "w") as g:
             for row in f(random.Random(seed + i), n, rate):

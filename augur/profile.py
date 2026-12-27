@@ -213,7 +213,8 @@ def _tp_list(tp: int) -> str:
 
 def profiler_command(a, only_skew: bool = False) -> list[str]:
     """The fork profiler invocation for the layers (default) or skew stage."""
-    cmd = [a.python, "-m", "profiler", "profile", a.model, "--hardware", a.hardware, "--tp", _tp_list(a.tp),
+    module = "augur.profile_grid" if a.grid == "fine" and not only_skew else "profiler"
+    cmd = [a.python, "-m", module, "profile", a.model, "--hardware", a.hardware, "--tp", _tp_list(a.tp),
            "--max-num-batched-tokens", str(a.max_batch_tokens), "--max-num-seqs", str(a.max_num_seqs),
            "--max-model-len", str(a.max_model_len), "--attention-max-kv", str(a.max_kv),
            "--gpu-memory-utilization", str(a.gpu_memory_utilization)]
@@ -360,6 +361,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default=None, help="vLLM dtype; default: the checkpoint's")
     p.add_argument("--variant", default=None, help="profile folder name; default: the profiler's (e.g. bf16)")
     p.add_argument("--no-skew", action="store_true", help="leave out the skew sweep (hours)")
+    p.add_argument("--grid", choices=["fine", "coarse"], default="fine",
+                   help="fine: more layer sizes, and more decode counts and KV lengths beside a prefill, where doubling "
+                        "misses a bend (augur.profile_grid; the attention sweep takes about twice as long); coarse: the "
+                        "fork's own grid")
     p.add_argument("--decode-q-lens", default=None, metavar="LIST",
                    help="query tokens per decode sequence to profile, e.g. 1,4 for speculative decoding with 3 draft "
                         "tokens (verification steps run 1 + k queries per request; unprofiled lengths are priced "
@@ -428,6 +433,9 @@ def run(a, stages: list[str], work: Path) -> int:
     print("grid (axes before the profiler's feasibility filters and CUDA-graph anchors):")
     for name, pts in preview["axes"].items():
         print(f"  {name:30s} {len(pts):3d} points: {pts if len(pts) <= 24 else str(pts[:10])[:-1] + ', ..., ' + str(pts[-6:])[1:]}")
+    if a.grid == "fine":
+        print("  and, with --grid fine: layer tables every 8 tokens; beside a prefill, decodes every 8 from 40 and KV lengths "
+              "half way between those from 256 to 3072")
     print(" ", estimate_text(a, preview))
 
     gpus = []
@@ -558,6 +566,7 @@ def provenance(a, gpus, mem_json: Path, work: Path) -> dict:
         "command": " ".join(sys.argv),
         "max_kv": a.max_kv, "max_batch_tokens": a.max_batch_tokens, "max_num_seqs": a.max_num_seqs,
         "max_model_len": a.max_model_len, "gpu_memory_utilization": a.gpu_memory_utilization,
+        "grid": a.grid,
         "skew_sweep": not a.no_skew and (work / "skew.done.json").is_file(),
         "finished": time.strftime("%Y-%m-%d"),
     }}

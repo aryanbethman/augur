@@ -6,6 +6,7 @@ import json
 from argparse import Namespace
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -44,7 +45,10 @@ def test_profiler_commands():
     a = args("--max-kv", "16384", "--no-skew")
     a.max_model_len = 16386
     cmd = P.profiler_command(a)
-    assert cmd[1:5] == ["-m", "profiler", "profile", "org/m"]
+    assert cmd[1:5] == ["-m", "augur.profile_grid", "profile", "org/m"]
+    assert P.profiler_command(a, only_skew=True)[2] == "profiler"
+    a.grid = "coarse"
+    assert P.profiler_command(a)[2] == "profiler"
     assert cmd[cmd.index("--tp") + 1] == "1,4"  # the profiler needs TP 1 in the sweep
     for flag, val in (("--attention-max-kv", "16384"), ("--max-num-batched-tokens", "8192"),
                       ("--max-num-seqs", "1024"), ("--max-model-len", "16386")):
@@ -216,3 +220,38 @@ def test_variant_reaches_the_converter():
     cmd = P.convert_command(a, "bf16-tp4proj", P.Path("o.json.gz"), None, None)
     assert cmd[cmd.index("--profile-variant") + 1] == "bf16-tp4proj"
     assert "--profile-variant" not in P.convert_command(args(), "bf16", P.Path("o.json.gz"), None, None)
+
+
+def test_the_finer_grid_changes_the_module_and_not_the_fork(tmp_path, monkeypatch):
+    from augur import profile_grid as G
+    core = tmp_path / "profiler" / "core"
+    core.mkdir(parents=True)
+    for d in (core, core.parent):
+        (d / "__init__.py").write_text("")
+    text = """class C:
+    def f(self, limits, args, plan, chunk_vals, n_dec_vals, kv_vals, kv_cap):
+        for n in union_grid(limits.max_num_batched_tokens, args.grid_factor, plan.forward_sizes):
+            pass
+        base_chunks, base_decode = set(chunk_vals), set(n_dec_vals)
+        # The prefill key axis needs more reach
+        for chunk in chunk_vals:
+            for n_dec in 0 if chunk == 0 else n_dec_vals if chunk in base_chunks else [0]:
+                if 1:
+                    for kv_d in kv_vals:
+                        pass
+"""
+    (core / "categories.py").write_text(text)
+    (core.parent / "__main__.py").write_text("from profiler.core import categories as c\nprint(c.C.f.__code__.co_varnames)")
+    out = subprocess.run([sys.executable, "-m", "augur.profile_grid"], cwd=tmp_path, capture_output=True, text=True,
+                         env=dict(os.environ, PYTHONPATH=os.getcwd()))
+    assert "mixed_decode_vals" in out.stdout, out.stderr
+    assert (core / "categories.py").read_text() == text
+    with pytest.raises(ValueError, match="--grid coarse"):
+        G.finer(text.replace("base_chunks", "chunks"))
+
+
+@needs_fork
+def test_the_finer_grid_fits_the_fork():
+    from augur import profile_grid as G
+    with open(os.path.join(FORK, "profiler", "core", "categories.py")) as f:
+        compile(G.finer(f.read()), "categories.py", "exec")
