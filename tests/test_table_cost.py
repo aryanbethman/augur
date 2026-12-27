@@ -88,6 +88,18 @@ def test_prices_hold_when_the_caches_fill(monkeypatch):
     assert mismatches(TableCost(path, lss_lookup=True), rows + rows) == []
 
 
+def test_steps_beyond_the_profile_are_counted_without_growing_memory(monkeypatch):
+    # The keys of such steps live as long as their prices: at scale every step of a long run can be a new shape.
+    import augur.cost.tables as tables
+    monkeypatch.setattr(tables, "CACHE_MAX", 7)
+    cost = TableCost(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B"))
+    shapes = [StepShape([SeqWork(1, 10**6 + 16 * i, True)]) for i in range(50)]
+    for s in shapes + shapes:
+        cost.step_ns(s)
+    assert cost.steps_beyond_profile == cost.steps == 100
+    assert len(cost._beyond) <= 7
+
+
 def fork_has(path, d):
     """Whether the fork's attention.csv is the one the profile was made from."""
     src = json.loads(gzip.decompress(path.read_bytes()))["provenance"]["source_sha256"]["attention.csv"]

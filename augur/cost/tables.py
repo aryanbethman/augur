@@ -482,8 +482,8 @@ class TableCost(RingTP):
         self._warned: set = set()
         self._cache: dict[tuple, int] = {}
         # Steps priced above the profile's largest value on some axis (linear extrapolation from the
-        # top two grid points, not a measurement): which axes, per step shape, and how many steps.
-        self._beyond: dict[tuple, tuple] = {}
+        # top two grid points, not a measurement): which of the cached shapes are, and how many steps.
+        self._beyond: set[tuple] = set()
         self._limits = {"tokens": min(keys[-1] for keys, _ in self._dense.values()),
                         "sequences": min(keys[-1] for keys, _ in self._per_seq.values())}
         self.steps = 0
@@ -809,7 +809,6 @@ class TableCost(RingTP):
         price = self._pricer(batch, tokens, rows)
         beyond = self._beyond_axes(pre, n_dec, kv_max, dq, max(int(tokens), 1), max(int(rows), 1))
         if beyond:
-            self._beyond[key] = beyond
             self.steps_beyond_profile += 1
         ns = sum(price(n) for n in self._prologue)
         ns += self._repeat * sum(count * price(n) for n, count in self._block.items())
@@ -823,5 +822,8 @@ class TableCost(RingTP):
             ns = max(1, ns + self._whole_step_ns(n_dec, kv_mean))
         if len(self._cache) >= CACHE_MAX:
             self._cache.clear()
+            self._beyond.clear()
         self._cache[key] = ns
+        if beyond:
+            self._beyond.add(key)
         return ns
