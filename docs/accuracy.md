@@ -1378,7 +1378,7 @@ the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). 16 engi
 
 ## 10. Long documents, agents, and the comparison on agentic traces (2026-12-27)
 
-Long documents came out 11.7% too slow on TTFT in the first blind test. Looking for the cause turned up five errors. None of the fixes is
+Long documents came out 11.7% too slow on TTFT in the first blind test. Looking for the cause turned up six errors. None of the fixes is
 fitted to a serving run:
 
 - **Lookup of steps with a prefill.** The table holds more decode counts for steps without a prefill than beside one. For a count missing
@@ -1394,7 +1394,11 @@ fitted to a serving run:
   measured to 4,096 tokens of context. Both are now timed on the kernel with made-up batches (`augur.profile_decode`,
   `augur.profile_shared`, grid `long`): 2.4% mean error on the attention of 360 batches of real runs, from 6.1%.
 
-**Blind tests 3 to 7.** Predictions locked by checksum first, then two real runs of each workload. Mean absolute error over TTFT, TPOT
+- **Whole decode steps.** The layers are profiled one at a time; a server runs a decode step as one CUDA graph, 0.2 to 1.1 ms faster than
+  their sum with two requests or more. `augur.profile_step` measures that on made-up batches of equal requests (two runs agree within
+  0.12 ms, mostly 0.02). Added after test 7.
+
+**Blind tests 3 to 8.** Predictions locked by checksum first, then two real runs of each workload. Mean absolute error over TTFT, TPOT
 and latency of the test's workloads:
 
 | Test | Workloads | Published before | Candidate at the time |
@@ -1404,14 +1408,18 @@ and latency of the test's workloads:
 | 5 | GAIA, OpenHands x 3, AgentX with 16 GiB offload | 6.8% | 5.5% |
 | 6 | agents, documents + chat, surge, long documents | 16.5% | 3.3% |
 | 7 | OpenHands and GAIA (sessions not used before), busy chat, long documents | 5.9% | 3.3% |
+| 8 | chat, multi-turn, bursts, OpenHands (sessions not used before) | 4.8% (version of test 7) | 2.6% |
 
-Tests 3 to 5 led to the last three fixes. Test 7 is the only one of the final version, which had to pass a rule written before it was
-scored: no worse than 0.1 points on the older real runs (86 runs; TTFT 3.39 to 3.45%, TPOT 1.82 to 1.71%, latency 2.40 to 2.27%), better
+Tests 3 to 5 led to the fixes of order and of agents' decode steps, test 7 to the whole decode steps. The version of test 7 had to pass a
+rule written before it was scored: no worse than 0.1 points on the older real runs (86 runs; TTFT 3.39 to 3.45%, TPOT 1.82 to 1.71%, latency 2.40 to 2.27%), better
 over the 21 earlier blind workloads (4.14 to 3.75%), and not worse on test 7 (5.00 to 3.28%). Its numbers, TTFT / TPOT / latency:
 OpenHands -4.6 / -3.3 / -3.9%, GAIA -0.5 / +2.6 / +2.2%, busy chat +5.6 / +5.8 / +5.7%, long documents -3.4 / -0.2 / -1.3%.
 
 - **Overload magnifies step errors.** Steps 1% slower or faster move the TTFT error of the surge workload from +18% to +34% or +2%.
-- **Busy chat is the weakest.** Decode steps are priced about 2% too slow, by 0.3 ms with few requests and 1.4 ms with 65-96. Open.
+- **Busy chat was the weakest**, its decode steps priced about 2% too slow. The whole-step measurement passed the same kind of rule: older
+  real runs 3.45 to 2.88% (TTFT), 1.71 to 1.62% (TPOT), 2.27 to 2.10% (latency); the 25 workloads of tests 1 to 7 3.68 to 2.42%; test 8
+  4.77 to 2.59%. Busy chat's latency error went from +5.7 to +1.6%. Test 8, TTFT / TPOT / latency: chat +5.6 / +3.2 / +3.1%, multi-turn
+  +2.1 / 0.0 / 0.0%, bursts -0.5 / -0.1 / -0.2%, OpenHands -6.0 / -5.2 / -5.0% (from -4.1 / -5.6 / -4.0%: agents lose a little).
 - **Order can matter more than price.** Mooncake's trace has 28 arrival times for 400 calls. With the order the real client happened to send
   them in, cache hits match (35.4 against 35.6%, 35.8 against 36.4%) and TTFT is +7 to +13%; with random orders it is +9 to +21%.
 

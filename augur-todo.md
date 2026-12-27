@@ -54,9 +54,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 
 3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
    slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
-4. [ ] **Decode steps of plain chat are priced about 2% too slow** (0.3 ms with a few requests, 1.4 ms with 65-96), which makes busy chat
-   6% slow end to end (docs/accuracy.md section 10). The attention kernel, timed on real batches, explains the measured steps, so the
-   rest of the step is what is off: time whole model steps inside vLLM's CUDA graph and compare.
+4. [ ] **OpenHands sessions come out 4-5% too fast** (docs/accuracy.md section 10). In batches of 3 to 7 requests with a common prompt it matters
+   which of them the attention kernel runs side by side; the price only knows how much is shared in all.
 5. [ ] **The front end:** about 4 ms too slow at light load since the host runs at full CPU speed; a disconnect takes 0.3 ms, not 3.4.
 6. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not
    priced (in batches of 3 to 7 it matters who runs side by side); prefill chunks that read a shared prefix are not discounted.
