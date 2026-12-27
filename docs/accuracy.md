@@ -1255,6 +1255,10 @@ next schedule. The real runs' replays are unchanged.
 Same host (two RTX 4060 Ti, i7-12700, CPU governor `performance`), Qwen3-1.7B unless said otherwise. Errors are augur minus real,
 on the mean of TTFT / TPOT / latency over all calls.
 
+**Every real run so far.** 149 runs replay step for step, 725,471 steps: 132 on 0.33 (601,145), the six on 0.36 (51,676), the five of
+Qwen3-4B (28,817) and the six prefill/decode runs (43,833). Three do not: two recorded before their log held what the replay needs
+(arrival times for a deadline policy; the order in which aborted calls are freed) and a latency probe without a trace.
+
 **Blind tests.** The predictions were written and their checksums locked before any real run of these workloads. Each workload ran
 twice for real; the two runs differ from their mean by at most 1%.
 
