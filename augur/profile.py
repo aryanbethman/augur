@@ -435,7 +435,8 @@ def run(a, stages: list[str], work: Path) -> int:
         print(f"  {name:30s} {len(pts):3d} points: {pts if len(pts) <= 24 else str(pts[:10])[:-1] + ', ..., ' + str(pts[-6:])[1:]}")
     if a.grid == "fine":
         print("  and, with --grid fine: layer tables every 8 tokens; beside a prefill, decodes every 8 from 40 and KV lengths "
-              "half way between those from 256 to 3072")
+              "half way between those from 256 to 3072; decodes alone at every count to 16, then every 4 and 8, and all those "
+              "half-way KV lengths")
     print(" ", estimate_text(a, preview))
 
     gpus = []

@@ -148,7 +148,7 @@ def test_shared_stage_measures_one_ranks_heads_and_ends_up_in_the_profile(tmp_pa
 
 
 def test_all_shared_grids_at_once():
-    assert cases("all") == cases("main") + cases("second") + cases("third")
+    assert cases("all") == cases("main") + cases("second") + cases("third") + cases("long")
 
 
 def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
@@ -233,6 +233,7 @@ def test_the_finer_grid_changes_the_module_and_not_the_fork(tmp_path, monkeypatc
         for n in union_grid(limits.max_num_batched_tokens, args.grid_factor, plan.forward_sizes):
             pass
         base_chunks, base_decode = set(chunk_vals), set(n_dec_vals)
+        pure_decode_vals = sorted(base_decode | {n for values in decode_anchors.values() for n in values})
         # The prefill key axis needs more reach
         for chunk in chunk_vals:
             for n_dec in 0 if chunk == 0 else n_dec_vals if chunk in base_chunks else [0]:

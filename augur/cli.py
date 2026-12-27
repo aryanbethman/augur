@@ -282,7 +282,7 @@ def _parser() -> argparse.ArgumentParser:
                         "simulated, not part of this. Ignored with --replay-durations and --replay-arrivals")
     p.add_argument("--frontend-us-per-token", type=float, default=3.0,
                    help="API-server time per prompt token (tokenization, request parsing), added to "
-                        "--frontend-latency-ms: 3.0 us fits 256, 1,024 and 4,096-token prompts at light load "
+                        "--frontend-latency-ms; calls still reach the engine in the order they were sent: 3.0 us fits 256, 1,024 and 4,096-token prompts at light load "
                         "(vLLM 0.33, i7-12700; intake 3.5 / 5.9 / 14 ms, median). Ignored with --replay-durations "
                         "and --replay-arrivals")
     p.add_argument("--delivery-latency-ms", type=float, default=2.0,

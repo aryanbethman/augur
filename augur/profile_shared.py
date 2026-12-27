@@ -6,7 +6,7 @@ few-shot header, a document); a block several of them read is served from the L2
 kernel finishes sooner.  ``augur.cost.tables`` prices that with a small model of the decode part of the attention
 time; this module measures the data it is fitted to and writes the fit into a profile.
 
-    python -m augur.profile_shared measure --out shots.csv [--grid all|main|second|third]     (GPU 0: one process, no TP)
+    python -m augur.profile_shared measure --out shots.csv [--grid all|main|second|third|long]     (GPU 0: one process, no TP)
     python -m augur.profile_shared fit shots.csv [more.csv ...] [--profile augur/profiles/<hw>/<model>/bf16-tp1.json.gz]
 
 ``measure`` times vLLM's own paged-attention kernel (flash-attn v2, as ``--attention-backend FLASH_ATTN`` runs it)
@@ -39,6 +39,7 @@ GRIDS = {  # (decodes, KV lengths, groups, shared fractions)
     "main": ((16, 32, 48, 64), (1024, 2048, 3072, 4096), (1, 4, 16), (0.25, 0.5, 0.75, 0.9)),
     "second": ((2, 4, 8, 12, 24, 40, 56, 96, 128), (1536, 3000), (1, 4, 16), (0.4, 0.8)),
     "third": ((8, 16, 48, 96), (3000, 2048), (1, 4), (0.06, 0.12, 0.2)),
+    "long": ((2, 3, 4, 5, 6, 8, 12, 16), (8192, 16384, 24576), (1, 2), (0.1, 0.2, 0.35, 0.5, 0.75)),  # agent contexts
 }
 
 
@@ -66,8 +67,9 @@ def unique_fraction(nd: int, kv: int, groups: int, shared: int) -> float:
 
 # --- measurement (GPU) -------------------------------------------------------
 
-def time_shot(nd, kv, groups, shared, heads, reps=6) -> float:
-    """Median ns per layer call of one decode batch (see the module docstring)."""
+def time_shot(nd, kv, groups, shared, heads, reps=6, rows=None) -> float:
+    """Median ns per layer call of one decode batch (see the module docstring). ``rows``: pad the batch to this many
+    requests with empty ones, as vLLM does when a CUDA graph runs the step."""
     import torch
     from vllm.vllm_flash_attn import flash_attn_varlen_func
 
@@ -78,16 +80,18 @@ def time_shot(nd, kv, groups, shared, heads, reps=6) -> float:
     nblocks = 1 + groups * shared_blocks + nd * tail
     caches = [tuple(torch.randn(nblocks, BLOCK, hkv, dim, device=dev, dtype=torch.bfloat16) for _ in range(2))
               for _ in range(ROTATE)]
-    table = torch.zeros(nd, shared_blocks + tail, dtype=torch.int32)
+    rows = rows or nd
+    table = torch.zeros(rows, shared_blocks + tail, dtype=torch.int32)
     private = 1 + groups * shared_blocks
     for i in range(nd):
         table[i, :shared_blocks] = torch.arange(1 + i % groups * shared_blocks, 1 + (i % groups + 1) * shared_blocks)
         table[i, shared_blocks:] = torch.arange(private + i * tail, private + (i + 1) * tail)
     table = table.to(dev)
-    q = torch.randn(nd, hq, dim, device=dev, dtype=torch.bfloat16)
+    q = torch.randn(rows, hq, dim, device=dev, dtype=torch.bfloat16)
     out = torch.empty_like(q)
-    cu = torch.arange(nd + 1, dtype=torch.int32, device=dev)
-    used = torch.full((nd,), kv, dtype=torch.int32, device=dev)
+    cu = torch.arange(rows + 1, dtype=torch.int32, device=dev).clamp(max=nd)
+    used = torch.full((rows,), kv, dtype=torch.int32, device=dev)
+    used[nd:] = 0
 
     def sweep():
         for k, v in caches:

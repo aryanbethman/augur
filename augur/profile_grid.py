@@ -10,6 +10,8 @@ from point to point, which is too far apart in two places (RTX 4060 Ti, Qwen3-1.
 * attention of decodes beside a prefill: it bends where the decodes' cached tokens add up to some 70k, and the counts
   measured there were 45, 64, 91 and 128. Here: also every 8 decodes from 40 up, the maximum less one (a full batch
   with one prefill), and KV lengths half way between the doublings.
+* attention of decodes alone: the counts were 4, 6, 8, 11 and 16, and a step jumps from 4 decodes to 5. Here: every count
+  to 16, every 4 to 64, every 8 above, and KV lengths half way between the doublings up to the longest.
 
 The attention sweep gets about twice as long.
 """
@@ -28,16 +30,22 @@ EDITS = (
      "        top = limits.max_num_batched_tokens\n"
      "        for n in sorted({*union_grid(top, args.grid_factor, plan.forward_sizes), *range(8, top + 1, 8),\n"
      "                         *range(65, top + 1, 64)}):\n"),
+    # decode counts of steps without a prefill
+    ("        pure_decode_vals = sorted(base_decode | {n for values in decode_anchors.values() for n in values})\n",
+     "        most = limits.max_num_seqs + 1\n"
+     "        pure_decode_vals = sorted(base_decode | {n for values in decode_anchors.values() for n in values}\n"
+     "                                  | {n for n in (*range(1, 17), *range(20, 64, 4), *range(64, most, 8)) if n < most})\n"),
     # decode counts and KV lengths beside a prefill
     ("        base_chunks, base_decode = set(chunk_vals), set(n_dec_vals)\n",
      "        base_chunks, base_decode = set(chunk_vals), set(n_dec_vals)\n"
      "        mixed_decode_vals = sorted(base_decode | set(range(40, limits.max_num_seqs, 8)) | {limits.max_num_seqs - 1})\n"),
     ("        # The prefill key axis needs more reach",
-     "        fine_kv = {v * 3 // 2 for v in kv_vals if 256 <= v and v * 3 // 2 <= min(kv_cap, 3072)}\n"
+     "        halves = {v * 3 // 2 for v in kv_vals if 256 <= v and v * 3 // 2 <= kv_cap}\n"
+     "        fine_kv = {v for v in halves if v <= 3072}\n"
      "        # The prefill key axis needs more reach"),
     ("else n_dec_vals if chunk in base_chunks else [0]", "else mixed_decode_vals if chunk in base_chunks else [0]"),
     ("                    for kv_d in kv_vals:\n",
-     "                    for kv_d in (sorted({*kv_vals, *fine_kv}) if n_dec and chunk else kv_vals):\n"),
+     "                    for kv_d in sorted({*kv_vals, *(fine_kv if chunk else halves)} if n_dec else kv_vals):\n"),
 )
 
 
