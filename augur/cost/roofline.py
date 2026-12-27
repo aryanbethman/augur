@@ -73,8 +73,8 @@ class RooflineParams:
 # roofline_fit lists the measurements left out.  Rounded to three digits.  sampler_ovh_ns sits at its upper bound
 # (30 us): the profiles' sampler times are irregular in the number of requests.
 DEFAULT_PARAMS = RooflineParams(
-    gemm_flops_eff=0.723, gemm_mem_eff=0.885, gemm_ovh_ns=5810.0, elem_bw_scale=1.93, elem_ovh_ns=2340.0,
-    attn_flops_eff=0.567, attn_mem_eff=0.671, attn_pre_mem_eff=0.573, attn_ovh_ns=14500.0, sampler_ovh_ns=30000.0)
+    gemm_flops_eff=0.723, gemm_mem_eff=0.886, gemm_ovh_ns=5810.0, elem_bw_scale=1.93, elem_ovh_ns=2340.0,
+    attn_flops_eff=0.592, attn_mem_eff=0.674, attn_pre_mem_eff=0.344, attn_ovh_ns=13300.0, sampler_ovh_ns=30000.0)
 
 
 class Arch(NamedTuple):

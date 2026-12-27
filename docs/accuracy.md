@@ -1255,8 +1255,8 @@ next schedule. The real runs' replays are unchanged.
 Same host (two RTX 4060 Ti, i7-12700, CPU governor `performance`), Qwen3-1.7B unless said otherwise. Errors are augur minus real,
 on the mean of TTFT / TPOT / latency over all calls.
 
-**Every real run so far.** 191 runs replay step for step, 988,840 steps: 166 on 0.33 (825,062), the six on 0.36 (51,676), 13 of
-Qwen3-4B (68,269) and the six prefill/decode runs (43,833). Three do not: two recorded before their log held what the replay needs
+**Every real run so far.** 207 runs replay step for step, 1,063,919 steps: 195 on 0.33 (968,410, of them 21 of Qwen3-4B), the six on
+0.36 (51,676) and the six prefill/decode runs (43,833). Three do not: two recorded before their log held what the replay needs
 (arrival times for a deadline policy; the order in which aborted calls are freed) and a latency probe without a trace.
 
 **Blind tests.** The predictions were written and their checksums locked before any real run of these workloads. Each workload ran
@@ -1414,6 +1414,21 @@ Tests 3 to 5 led to the fixes of order and of agents' decode steps, test 7 to th
 rule written before it was scored: no worse than 0.1 points on the older real runs (86 runs; TTFT 3.39 to 3.45%, TPOT 1.82 to 1.71%, latency 2.40 to 2.27%), better
 over the 21 earlier blind workloads (4.14 to 3.75%), and not worse on test 7 (5.00 to 3.28%). Its numbers, TTFT / TPOT / latency:
 OpenHands -4.6 / -3.3 / -3.9%, GAIA -0.5 / +2.6 / +2.2%, busy chat +5.6 / +5.8 / +5.7%, long documents -3.4 / -0.2 / -1.3%.
+
+**Blind test 9: Qwen3-4B.** Profiled again with everything `augur.profile` measures now, then four new workloads, predictions of three
+versions locked first, two real runs each. Mean absolute error over the 12 numbers: the morning's profile 2.5%, with the finer grid and
+the decode measurements 2.2%, with the whole-step measurement too 3.2%.
+
+| Workload | Shipped (without the whole-step measurement) | With it |
+| --- | --- | --- |
+| chat | +3.1 / +3.3 / +3.4% | +1.3 / +0.7 / +0.7% |
+| documents + chat | -1.2 / +1.5 / +0.6% | -4.8 / -0.5 / -1.9% |
+| multi-turn | -1.3 / -0.2 / -0.6% | -6.4 / -1.2 / -2.8% |
+| agents | -6.1 / -1.0 / -3.7% | -8.4 / -3.8 / -5.3% |
+
+The version named before the test was the last one, so 3.2% is the blind result; the profile ships without that measurement because the test
+came out better without it, which is a choice made after the scores. Why it helps one model and not the other is open. augur also gives this
+model 1.4% more KV cache than the real server has (2,321 blocks against 2,288).
 
 - **Overload magnifies step errors.** Steps 1% slower or faster move the TTFT error of the surge workload from +18% to +34% or +2%.
 - **Busy chat was the weakest**, its decode steps priced about 2% too slow. The whole-step measurement passed the same kind of rule: older
