@@ -83,7 +83,8 @@ transfer cost from `--kv-offload-gbps` / `--kv-offload-latency-ns`, by default
 the CPU memory's, as LLMServingSim prices KV loads), and secondary tiers behind
 the CPU one through vLLM's offload tiering (`--kv-offload-tier
 NAME:GIB:GBPS[:LATENCY_NS]`, repeatable; `cxl:GIB` takes LLMServingSim's CXL
-numbers, 60 GB/s and 250 ns). KV offload also runs with prefill/decode (vLLM's
+numbers, 60 GB/s and 250 ns). `--kv-tier-shared-by N` puts the tier of every N engines in one
+shared pool (CXL memory behind a switch), `--kv-tier-pool-gbps G` caps its port. KV offload also runs with prefill/decode (vLLM's
 MultiConnector of NIXL and the OffloadingConnector) and with DP.
 `--kv-offload-extra-config JSON` passes the OffloadingConnector's
 `kv_connector_extra_config`, so an out-of-tree CPU-tier eviction policy loads
@@ -106,8 +107,8 @@ The summary reports each group. With prefill/decode the groups fill the prefill 
 `--lmcache-gib G` runs LMCache: its own vLLM connector and its own CPU cache manager and
 eviction policy, unmodified (`pip install 'augur[lmcache]'`; vLLM 0.36 needs LMCache 0.6), with augur in place of the
 LMCache server process and the copies. `--lmcache-engines-per-server N` lets N engines share
-a server, so one loads what another stored. Not checked against a real LMCache server yet
-(docs/accuracy.md section 8).
+a server, so one loads what another stored. Within 3.4% of real LMCache runs in mean TTFT and latency
+(docs/accuracy.md section 9).
 
 `--contention on` turns every KV transfer (offload, tiers, prefill/decode
 pulls) into a flow through shared resources (PCIe links, the host's PCIe root
@@ -119,7 +120,8 @@ its bandwidths.
 `--step-log-vllm PREFIX` writes vLLM's step log (one file per engine when there
 are several), and `--replay-durations PREFIX` replays it: single engines,
 round-robin engines, prefill/decode and DP, with and without offload, must make
-the same decisions step for step. When a run goes beyond the range its profile
+the same decisions step for step. For a real prefill/decode run give the two
+servers' logs, `--replay-durations PREFILL.jsonl,DECODE.jsonl`. When a run goes beyond the range its profile
 measured (KV length, tokens per step), augur warns and counts the steps
 (`steps_beyond_profile` in the summary): their prices are extrapolated.
 
@@ -134,6 +136,7 @@ when comparing with it.
 | `augur.verify.hooks.LoggingScheduler` / `LoggingAsyncScheduler` | vLLM's own schedulers, logging every step (`--scheduler-cls` on `vllm serve`, `AUGUR_STEP_LOG=<path>`) |
 | `augur.verify.client` | Replays a trace against `vllm serve` with the same token-id prompts and exact output lengths |
 | `augur ... --replay-durations <log>` + `python -m augur.verify.replay compare` | Reruns a logged run with its arrival times and step durations; scheduling decisions must match step for step |
+| `scripts/real_trace_run.sh`, `real_pd_run.sh`, `real_lmcache_check.sh` | Make such a run: one server; a prefill and a decode server over NIXL; a server with LMCache |
 | `scripts/check_real_runs.py` | Does both for every recorded real run it finds: replays it, simulates it afresh and compares the times |
 | `augur.verify.stepcheck` | Prices every step of a real run and compares with its measured time |
 | `augur.verify.breakdown` | Splits augur's end-to-end error on a real run into outside the step loop, step time and scheduling decisions |

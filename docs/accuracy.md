@@ -10,8 +10,10 @@ augur's error has two independent sources, checked separately:
    GPU profile (LLMServingSim's profiler), so this error is the profile's.
    Checked per step and end to end against real runs.
 
-Hardware for all real runs: one RTX 4060 Ti, vLLM 0.33.0, Qwen3-1.7B,
-`max_num_seqs` 128, 2,048-token budget, prefix caching and chunked prefill on.
+Hardware for the real runs, unless a section says otherwise: one RTX 4060 Ti,
+vLLM 0.33.0, Qwen3-1.7B, `max_num_seqs` 128, 2,048-token budget, prefix caching
+and chunked prefill on. Section 9 has the newest: blind tests, Qwen3-4B,
+prefill/decode, vLLM 0.36.
 
 ## 1. Decisions: identical to vLLM
 
@@ -1167,7 +1169,7 @@ what the scheduler of 0.36 would have decided at the same arrivals and step time
 
 In the last one the first difference is step 4,172: 0.33 computes a 1,650-token prompt of which 32 tokens are cached,
 while 0.36 still finds 1,376 more in the CPU tier and waits 0.5 s for them. Which change in vLLM keeps them there was not
-traced. No real run on 0.36 has been made.
+traced. Real runs on 0.36 are in section 9.
 
 **Every recorded real run on disk, on 0.33** (`scripts/check_real_runs.py`; 107 distinct runs on RTX 4060 Tis, nearly all
 Qwen3-1.7B). 105 replay exactly, 535,124 steps in all. One of the other two was logged before the step log held arrival
@@ -1212,13 +1214,12 @@ The suite passes on 0.33 and 0.36. On 0.34 and 0.35 eleven configurations were r
 prefill/decode, offload, tiers, speculation, kv-aware routing, MoE DP, workers, cancellation), not the suite.
 
 **Calls the client gives up** (`--request-timeout-s`, `cancel_after_ns`). vLLM's own abort runs when the disconnect
-reaches the engine: the client's time plus `--frontend-latency-ms` (an assumption; a disconnect's way through the API
-server was not measured). A real engine core handles an abort that comes in during a step just after it, before the
+reaches the engine: the client's time plus `--frontend-latency-ms` (measured since: about 0.3 ms, section 9). A real engine core handles an abort that comes in during a step just after it, before the
 step's outputs; augur, which applied those at the step's start, reaches the same scheduler state, as nothing is scheduled
 in between. A call whose last token was still on its way when the client left counts as given up. Checked by tests: no
 request or KV block is left behind (ten configurations, offload, contention, prefill/decode and DP included), workers
 give the same bytes, and a run replays its own log exactly. The step log now holds aborts, so a real run with
-`CLIENT_ARGS="--request-timeout-s S" scripts/real_trace_run.sh` can be replayed. None has been made.
+`CLIENT_ARGS="--request-timeout-s S" scripts/real_trace_run.sh` can be replayed (section 9).
 
 **Mixed clusters** (`--engine-group`). Each group is priced and sized as a run of its own; groups equal to the run's flags
 give the same bytes as no groups. The routers are vLLM's and know nothing of the GPUs behind them. No real mixed cluster was
@@ -1232,8 +1233,7 @@ i7-12700 (median 174, p99 442). Checked by tests: every full prompt chunk is sto
 plus the lookup's to within 10 ns, and no lock, half-written chunk or KV block is left after a run, aborted calls included.
 Not modelled: storage behind the CPU cache, unfull chunks, lazy offload, KV events, pool fragmentation, and the 300 s
 after which LMCache lets go of an aborted lookup's locks (here at once). Not supported with prefill/decode, DP,
-contention, kv-aware routing or replay. **Not compared with a real LMCache run**: `scripts/real_lmcache_check.sh` is
-ready for a GPU.
+contention, kv-aware routing or replay. Compared with real runs in section 9.
 
 **Least-loaded routing counts every call in flight.** Until 2026-12-26 augur's count for an engine left out calls whose KV
 was still on its way from a connector, so with prefill/decode a decode engine busy pulling looked idle. It is now vLLM's own
@@ -1249,6 +1249,125 @@ default made a test hit it; the bug is older.
 names, not the log's (only augur's own logs have such ties). And a synchronous step was taken to last until the next step
 that computed something, so an engine waiting for KV over a slow link seemed to be in one long step; it now lasts until the
 next schedule. The real runs' replays are unchanged.
+
+## 9. Real runs of 2026-12-26 and 27: blind tests, a second model, prefill/decode, LMCache, vLLM 0.36
+
+Same host (two RTX 4060 Ti, i7-12700, CPU governor `performance`), Qwen3-1.7B unless said otherwise. Errors are augur minus real,
+on the mean of TTFT / TPOT / latency over all calls.
+
+**Blind tests.** The predictions were written and their checksums locked before any real run of these workloads. Each workload ran
+twice for real; the two runs differ from their mean by at most 1%.
+
+| Workload | TTFT | TPOT | Latency |
+| --- | --- | --- | --- |
+| light chat | +4.2% | +1.6% | +1.6% |
+| heavy chat | +2.0% | +2.8% | +2.9% |
+| long documents | +11.7% | +3.7% | +4.7% |
+| multi-turn chat | +3.8% | 0.0% | 0.0% |
+| medium chat | +5.2% | +3.9% | +4.0% |
+| long documents, faster arrivals | +4.4% | +0.8% | +2.8% |
+| multi-turn chat, busy | +6.8% | +2.8% | +3.4% |
+| bursts | -9.6% | -1.6% | -2.5% |
+
+- **A new measurement of the layers was not adopted.** Matrix multiplies step up every 128 tokens on this GPU, which the shipped
+  profile's points (512, 1,024, 2,048) do not show, and a measurement every 8 tokens came out about 5% faster above 512. It would have
+  helped the long documents of the first test (+11.7% to -2.2% TTFT) but made the 88 older runs slightly worse. The second test (last
+  four rows) was to decide, by a rule written first: mean absolute error over its 12 numbers. 3.98% as shipped, 4.02% with the new
+  table, so the profile stays.
+- **CPU speed matters.** With the governor on `powersave` an idle host's decode steps take 6-11% longer.
+
+**A second model, Qwen3-4B**, profiled with `augur.profile` and predicted before any real run (one real run each; every other constant
+as fitted on Qwen3-1.7B). It leaves about 5 GiB of KV cache on this GPU, so calls are often preempted.
+
+| Workload | Locked prediction | With the two fixes below |
+| --- | --- | --- |
+| ShareGPT, sync | +0.6 / +2.2 / +0.9% | +1.3 / +1.1 / +1.3% |
+| ShareGPT, async | +7.3 / -2.9 / +5.3% | +1.2 / +1.3 / +1.2% |
+| light chat, async | +3.4 / +1.9 / +2.2% | +18.3 / +2.2 / +2.7% |
+| long documents, async | +6.3 / -7.0 / +4.7% | -0.5 / -0.4 / -0.5% |
+| multi-turn chat, async | +24.4 / +4.0 / +15.0% | -1.5 / -0.7 / -1.4% |
+
+The first column is the blind result; the second was made after seeing it. Neither fix is fitted to a run:
+- **KV cache size.** The first start of a model compiles it, which raises vLLM's peak activation (1.03 GiB, then 0.56) and shrinks the KV
+  cache it allots, that once. The profiler read that start: 2,107 blocks predicted, 2,288 on the real server from its second start on
+  (2,072 on its first). It now reads the second start. The last column uses each real server's own size.
+- **Shared KV.** Decodes that read the same cached blocks run faster. Only the shipped Qwen3-1.7B profile held that curve; `augur.profile`
+  now measures it (stage `shared`, 26 s here). The other shipped profiles (H100, RTX PRO 6000) still lack it, so they price
+  prefix-cached workloads too slow: by 10-12% on this multi-turn workload.
+- Light chat keeps a TTFT error of +18%: the median call is 7% off and a few preempted calls carry the mean.
+
+All five runs replay exactly (28,817 steps).
+
+**Prefill/decode against real servers** (`scripts/real_pd_run.sh`: a prefill server on one GPU, a decode server on the other, KV over
+NIXL). The first real comparison. Every engine's log replays step for step:
+
+| Real run | Prefill steps | Decode steps |
+| --- | --- | --- |
+| light chat, async, 0.33 | 313 / 313 | 9,836 / 9,836 |
+| long documents, async, 0.33 | 435 / 435 | 7,216 / 7,216 |
+| multi-turn, async, 0.33 | 395 / 395 | 5,787 / 5,787 |
+| ShareGPT 300, sync, 0.33 | 211 / 211 | 3,316 / 3,316 |
+| light chat, async, 0.36 | 313 / 313 | 9,855 / 9,855 |
+| multi-turn, async, 0.36 | 391 / 391 | 5,765 / 5,765 |
+
+The replay takes from the logs when each call reached the decode engine and which step reported each KV pull. The ShareGPT run was
+recorded again after the hooks learnt to log when the prefill engine hears that a pull is over: without it a prefill engine whose KV
+cache is full frees blocks too early (161 of 216 steps the same in the first recording).
+
+Simulated afresh, with the link taken from a plain copy between the two GPUs (6.5 GB/s) and from the pulls the servers logged
+(13.7 ms + 2.34 GB/s, fitted to the size and time of the pulls of the first three runs, not to any latency of a call):
+
+| Real run | 6.5 GB/s | 13.7 ms + 2.34 GB/s |
+| --- | --- | --- |
+| light chat, 0.33 | -13.8 / +0.8 / +0.3% | +2.0 / +0.8 / +0.8% |
+| long documents, 0.33 | -13.0 / -1.8 / -4.0% | +3.4 / -1.8 / -0.9% |
+| multi-turn, 0.33 | -4.1 / -0.2 / -0.4% | -4.0 / -0.2 / -0.4% |
+| ShareGPT 300, sync, 0.33 | +1.7 / +1.1 / +1.4% | +1.9 / +1.4 / +1.7% |
+| light chat, 0.36 | -13.8 / +1.0 / +0.6% | +7.2 / +1.0 / +1.2% |
+| multi-turn, 0.36 | -3.7 / +0.1 / 0.0% | -3.0 / +0.1 / 0.0% |
+
+A pull's bytes over its bandwidth is not what a call waits for. In the multi-turn run a pull of under 40 MB takes 20-30 ms, but the first
+token came 183 ms after the prefill's answer, and 174-176 ms in augur: vLLM starts a pull, hears of its end and schedules the call only
+between the steps of a busy decode engine.
+
+**A two-GPU engine** (TP 2, ShareGPT 300), with its own profile and the link as `scripts/tp_link_bench.py` measured it (3.62 GB/s,
+12.7 us): sync -0.2 / -0.7 / -0.5%, async +1.8 / +0.9 / +1.2%. Before the link was measured, speeds of 2, 4, 8 and 16 GB/s had been
+tried against the same runs; 4 GB/s was the closest.
+
+**LMCache against a real server** (SWE-bench, 50 sessions, 16 GiB; TTFT / latency): 0.33 sync -1.5 / -1.5% and on a repeat
+-3.4 / -3.3%, async -2.0 / -2.0%; 0.36 sync -1.6 / -1.6%. Its runs cannot be replayed yet.
+
+**vLLM 0.36.** Six real runs (ShareGPT and SWE-bench, the latter also with 16 GiB of KV offload; sync and async) replay exactly, 51,676
+steps. 0.36 reports a KV copy or pull with the step it ends in, 0.33 with the next one; augur follows whichever is installed. TTFT /
+latency: ShareGPT +2.5 / +2.4% sync, +2.8 / +2.5% async; SWE-bench +1.7 / +1.6%, +0.4 / +0.5%; with offload -1.0 / -1.2%, -1.2 / -0.8%.
+
+**Clients that give up.** A disconnect reaches a real engine in about 0.3 ms (augur assumes `--frontend-latency-ms`, 3.4). Runs with 40 s
+and 20 s timeouts replay exactly, but for one recorded before the log kept the order in which aborted calls are freed (587 of 592).
+
+**Routers on two real engines** (mean TTFT, ms): cache-aware 6,705, round-robin 9,191, kv-aware 9,432; augur 6,667 / 9,666 / 8,542. Both
+put cache-aware first; the order of the other two differs. Dense DP 2: +0.6 / +1.6% (TTFT / latency) sync, +5.1 / +4.0% async.
+
+**BLIS on the blind workloads** (inference-sim f2774ce6 of 2026-12-24, whose engine follows vLLM 0.35; its best encoding of the prompts;
+augur's step price for both, without the shared-KV term, which BLIS's batches cannot state). Latency error:
+
+| Workload | BLIS | augur, same price | augur |
+| --- | --- | --- | --- |
+| light, medium, heavy chat | +1.6, +4.0, +3.4% | +1.6, +4.0, +3.2% | +1.6, +4.0, +2.9% |
+| long documents, and faster | +4.7, +2.7% | +4.7, +2.7% | +4.7, +2.8% |
+| bursts | -2.4% | -2.6% | -2.5% |
+| multi-turn chat | +27.3% | +35.1% | 0.0% |
+| multi-turn chat, busy | +42.6% | +46.3% | +3.4% |
+
+With the same price the two are equally good, and on multi-turn BLIS is closer. What augur has over it here is that it knows which
+requests read the same blocks, and prices that. LLMServingSim's latency errors on the first four workloads were +2, +3, +7 and +35%.
+
+**Shared CXL memory** (`--kv-tier-shared-by N`, `--kv-tier-pool-gbps G`: N engines' caches in one pool, behind one port). Simulated only;
+the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). 16 engines, SWE-bench sessions, mean TTFT:
+- Light load, round-robin: a shared pool cuts 580-619 ms to 207-221 (hit rate 17 to 88%): any engine finds any session's KV.
+  With cache-aware routing (about 142 ms) it changes nothing.
+- 25 sessions per engine, cache-aware: no CXL 357 ms, private 283, shared 255; p99 3.7 / 2.3 / 1.8 s.
+- 50 per engine: the CPU cache in front of it decides. At 4 / 16 / 32 GiB of CPU cache, CXL takes 19.2 / 15.0 / 10.2 s to
+  14.6 / 10.1 / 10.1 s. The pool's size (32 to 128 GiB) makes no difference.
 
 ## Modeled, not yet checked against real vLLM
 
@@ -1266,7 +1385,8 @@ next schedule. The real runs' replays are unchanged.
   `SimMemoryTier` stands in for the tier itself: capacity with LRU eviction,
   a write lane and a read lane, each FIFO at latency + bytes / bandwidth on
   the virtual clock. Checked against augur's own logs (exact replay, sync and
-  async). Nothing real to compare with yet. `--kv-offload-tier cxl:GIB` takes
+  async). Nothing real to compare with yet; the same goes for a pool shared by
+  several engines (section 9). `--kv-offload-tier cxl:GIB` takes
   LLMServingSim's cxl_mem defaults, 60 GB/s and 250 ns per device (the fork's
   example values, not a measured device).
 - **vLLM Router policies** (`--router`). Ported from the router's source

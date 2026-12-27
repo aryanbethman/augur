@@ -9,7 +9,7 @@ Finished work lives in docs/accuracy.md and git history, not here.
 Rule for every change: output stays byte-identical unless the change is meant to move it, the six real-GPU replays
 stay exact, and the full test suite passes.
 
-Rule for large-scale runs (items 1, 2, 13): engines must be loaded as in production, so time goes to real
+Rule for large-scale runs (items 1, 2, 14): engines must be loaded as in production, so time goes to real
 scheduling work, not start-up, idle engines or a draining tail. scripts/baselines/speed.py's defaults do this:
 replicated ShareGPT at 10 req/s per GPU and SWE-bench at 0.2 sessions/s per GPU (the real single-GPU runs' rates).
 Report each run's busy share, mean batch against the real run's, and start-up CPU apart from the run
@@ -44,45 +44,41 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    prefill can hand a call over (known when its step starts) or an unpulled call can start its pull; the decode placement
    and the pulls' ends go through main, a handover applied in the instant it happens, after that instant's steps have
    started. It is the riskiest change left in the event loop: byte-identical output or nothing.
-2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but GPU 1's clock
-   lock hides timing, and augur and BLIS rank the routers differently at 64 and 1,024 engines. Settling which router
-   is best needs unlocked GPUs (rented, item 11).
+   **Workers wait for each other** on session workloads: 16 workers keep 4 to 7 cores busy (70B on 16,384 GPUs), probably because a session's
+   next call may come right after an answer, which bounds how far a worker may run ahead. Finding a longer safe window is the
+   biggest speed-up left.
+2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but augur and BLIS rank
+   the routers differently at 64 and 1,024 engines. Settling which router is best needs more GPUs (rented).
 
-## 2. Checks that need the 4060 Ti host (its NVIDIA driver is down since the reboot of 2026-12-26)
+## 2. Accuracy (docs/accuracy.md section 9)
 
-Everything here is written and tested without a GPU; what is missing is the real run. About 15 min of GPU each.
-
-3. [ ] **LMCache against a real server:** `scripts/real_lmcache_check.sh` (never run). Then replay with LMCache, for which
-   the step log lacks the lookups' answers and the loads' ends.
-4. [ ] **Clients that give up, for real:** `CLIENT_ARGS="--request-timeout-s 20" scripts/real_trace_run.sh`, replay it, and
-   measure how long a disconnect takes to reach the engine (augur assumes `--frontend-latency-ms`).
-5. [ ] **Real runs on vLLM 0.36:** the six replays, and async KV offload, where 0.36 decides differently from 0.33
-   (docs/accuracy.md section 8). Then the CPU term and the front-end constants, which are 0.33's.
-
-6. [ ] **Two step-time gaps the logs cannot settle** (docs/accuracy.md section 8), each a short microbenchmark:
-   - a prefill chunk below 2,048 tokens beside a few decodes takes about 5 ms longer than priced (1,024 + 1 tokens: 86.4 ms
-     against 81.6; 1,024 alone: 80.6 against 80.9), which makes `augur bench` TTFT 5-6% low at light load;
-   - decodes sharing much of their KV: 3-5% too slow at 48 requests or more, too fast below 16
-     (`python -m augur.profile_shared measure`), and prefill chunks that read a shared prefix are not discounted.
+3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
+   slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
+4. [ ] **Bursts:** TTFT is 9.6% low on the blind test. The breakdown tool cannot say why: its split of step time and decisions
+   means nothing on lightly loaded runs, where a small shift in time changes every batch.
+5. [ ] **The front end:** about 4 ms too slow at light load since the host runs at full CPU speed; a disconnect takes 0.3 ms, not 3.4.
+6. [ ] **Two step-time gaps:** a prefill chunk below 2,048 tokens beside a few decodes takes about 5 ms longer than priced, and
+   decodes sharing much of their KV are 3-5% too slow at 48 requests or more, too fast below 16; prefill chunks that read a shared
+   prefix are not discounted.
+7. [ ] **LMCache replay:** the step log lacks the lookups' answers and the loads' ends.
 
 ## 3. Standalone and reusable
 
-7. [~] **Install and run anywhere.** Done: no GPU or driver needed, vLLM 0.33 to 0.36, `scripts/setup_fork.sh`, a Dockerfile
+8. [~] **Install and run anywhere.** Done: no GPU or driver needed, vLLM 0.33 to 0.36, `scripts/setup_fork.sh`, a Dockerfile
    and a CI workflow. The setup script was run from scratch; the Docker build and the workflow were not. Open: a LICENSE (the
    owner's choice).
-8. [ ] **An unreleased vLLM on day one:** a release candidate or an open pull request run without changes to augur.
+9. [ ] **An unreleased vLLM on day one:** a release candidate or an open pull request run without changes to augur.
 
 ## 4. Needs rented GPUs
 
-9. [ ] **H100 profiles** for Llama-3.1-70B TP4 out to 32k KV tokens (the shipped one stops at 2,048 KV tokens and
+10. [ ] **H100 profiles** for Llama-3.1-70B TP4 out to 32k KV tokens (the shipped one stops at 2,048 KV tokens and
    2,048 tokens per step; augur warns and reports steps_beyond_profile). About 4-12 GPU hours.
-10. [ ] **MoE with wider expert parallelism** than DP2 + EP2 of TP1 ranks: profile those layouts, then price them from
+11. [ ] **MoE with wider expert parallelism** than DP2 + EP2 of TP1 ranks: profile those layouts, then price them from
    tables. Today they fall back to the fork's legacy EP table (unverified; its collective rule was derived for two
    ranks, and DP rounds through ASTRA-Sim cost ~25 ms each). MoE TP8 has no profile to fit against.
-11. [ ] **Real prefill/decode replay** (one prefill and one decode engine; needs NIXL), and multi-GPU timing on
-   GPUs without a clock lock (GPU 1 here is locked).
-12. [ ] **The per-step CPU term on a second host.** 1.3 ms is one host's value (i7-12700, vLLM 0.33).
-13. [ ] **Engines across hosts:** the same worker sync over the network, for 100k+ GPUs.
+12. [ ] **Multi-GPU timing on faster links** (NVLink, InfiniBand). Prefill/decode and TP 2 are checked on two 4060 Tis over PCIe.
+13. [ ] **The per-step CPU term on a second host.** 1.3 ms is one host's value (i7-12700, vLLM 0.33).
+14. [ ] **Engines across hosts:** the same worker sync over the network, for 100k+ GPUs.
 
 ## 5. Parked
 
