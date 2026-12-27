@@ -34,6 +34,14 @@ def read_log(path: str) -> list[dict]:
                 for line in f if line.strip()]
 
 
+def _of_real_pd_servers(path: str) -> bool:
+    """Whether real prefill/decode servers wrote the log (their request ids are wrapped, augur's are not). Only then does the
+    log say when transfers were over: augur's own leaves out what vLLM 0.36 hears of as a step ends, and its replay
+    computes the same transfers again. Called by: ReplayCost.from_log."""
+    with open(path) as f:
+        return any(_REAL_PD_RID.search(line) for line in f if '"add"' in line)
+
+
 def is_async(events: list[dict]) -> bool:
     """True if a step was scheduled before the previous step's update."""
     pending = 0
@@ -133,6 +141,10 @@ class ReplayCost:
         i = bisect.bisect_left(self.sched_times, now_ns)
         return self.sched_times[i] if i < len(self.sched_times) else None
 
+    def schedules_at(self, now_ns: int) -> int:
+        """How many schedules the log has at this very instant. Called by: Coordinator._replay_holds."""
+        return bisect.bisect_right(self.sched_times, now_ns) - bisect.bisect_left(self.sched_times, now_ns)
+
     @classmethod
     def from_logs(cls, paths: list[str]) -> list["ReplayCost"]:
         """One cost per engine log. Several engines share one time zero: the
@@ -163,11 +175,12 @@ class ReplayCost:
             if e["ev"] == "sched":
                 for r in e["tok"]:
                     first_sched_ns.setdefault(call_id(r), e["t"] - t0)
-        pd = {"decode_add_ns": {call_id(e["rid"]): e["t"] - t0 for e in ev if e["ev"] == "add" and e["rid"].endswith("@d")},
+        pd = {} if not _of_real_pd_servers(path) else {
+              "decode_add_ns": {call_id(e["rid"]): e["t"] - t0 for e in ev if e["ev"] == "add" and e["rid"].endswith("@d")},
               **{field: {call_id(r): _reported_at(e, sched_t, ran, is_async(ev)) - t0
                          for e in ev if e["ev"] == "upd" for r in e.get(key, ())}
                  for field, key in (("pull_end_ns", "recv"), ("sent_ns", "sent"))}}
-        if POLLS_AT_STEP_END:
+        if pd and POLLS_AT_STEP_END:
             pd["kv_reports"] = {i: ([call_id(r) for r in u.get("recv", ())], [call_id(r) for r in u.get("sent", ())])
                                 for i, (_, u) in enumerate(st) if "recv" in u or "sent" in u}
         rec = [e for e in ev if e["ev"] == "round"]

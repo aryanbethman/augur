@@ -242,7 +242,7 @@ class SimEngine:
         self.gpu_free_at = 0  # async: when the GPU stream finishes its queued batches
         self.batch_finish: "deque[int]" = deque()  # async: finish time per queued batch, FIFO
         self.batch_reports: "deque[bool]" = deque()  # async: per queued batch, its KV connector worker reported something
-        self.stepped_at: int | None = None  # sync: the instant of its last step
+        self.stepped_at: tuple[int, int] = (-1, 0)  # sync: the instant of its last step, and how many it took then
         self.batch_ran: deque[bool] = deque()  # and whether it computed anything
         self.sched_cpu_s = 0.0
         self.steps = 0

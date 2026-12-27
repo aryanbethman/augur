@@ -5,6 +5,7 @@ round-robin engines, prefill/decode and data parallelism, with and without KV of
 import csv
 import dataclasses
 import glob
+import gzip
 import json
 import os
 import random
@@ -85,6 +86,7 @@ def test_pd_replays_its_own_logs_exactly(tmp_path, sessions, mode):
     assert {r["instance id"] for r in rows} == {"1"}
 
 
+@pytest.mark.skipif(POLLS_AT_STEP_END, reason="augur's own log leaves out the pulls vLLM 0.36 hears of as a step ends")
 @pytest.mark.parametrize("mode", SCHEDULING)
 def test_pd_replays_logs_named_as_a_real_servers(tmp_path, sessions, mode):
     """Real servers wrap the ids of a call's two halves, and only their logs know how long each KV pull took: here the
@@ -97,11 +99,26 @@ def test_pd_replays_logs_named_as_a_real_servers(tmp_path, sessions, mode):
             text = re.sub(r'"([^"@]+@[pd])"', r'"cmpl-augur.\1.-0-8369cde2"', f.read())
         with open(path, "w") as f:
             f.write(text)
-    # augur's own log has no word of the pulls that vLLM 0.36 hears of as a step ends, so there the link must be the same
-    link = "0.8" if POLLS_AT_STEP_END else "16"
-    run(tmp_path, sessions, "rep", *pd, "--pd-link-bw", link, "--replay-durations", ",".join(logs), "--step-log-vllm", str(tmp_path / "rep"))
+    run(tmp_path, sessions, "rep", *pd, "--pd-link-bw", "16", "--replay-durations", ",".join(logs), "--step-log-vllm", str(tmp_path / "rep"))
     for real, rep in zip(logs, resolve_logs(str(tmp_path / "rep"), 2)):
         r = compare(real, rep)
+        assert r["steps_a"] == r["steps_b"] == r["identical_steps"] > 0, r
+
+
+@pytest.mark.skipif(not POLLS_AT_STEP_END, reason="recorded on vLLM 0.36")
+def test_a_real_prefill_decode_run_on_036_replays_exactly(tmp_path):
+    """8 sessions of multi-turn chat, a prefill and a decode server on two RTX 4060 Ti, KV over NIXL."""
+    with gzip.open(os.path.join(os.path.dirname(__file__), "data", "pd_real_036.json.gz"), "rt") as f:
+        real = json.load(f)
+    for name, key in (("w.jsonl", "workload"), ("tokens.jsonl", "tokens"), ("p.jsonl", "p"), ("d.jsonl", "d")):
+        (tmp_path / name).write_text(real[key])
+    logs = [str(tmp_path / x) for x in ("p.jsonl", "d.jsonl")]
+    run(tmp_path, str(tmp_path / "w.jsonl"), "rep", "--prefill-engines", "1", "--decode-engines", "1", "--block-size", "64",
+        "--num-gpu-blocks", str(real["num_gpu_blocks"]), "--max-num-seqs", "128", "--max-num-batched-tokens", "2048",
+        "--max-model-len", "8192", "--async-scheduling", "--no-recorded-outputs", "--filler-vocab", "150000",
+        "--replay-tokens", str(tmp_path / "tokens.jsonl"), "--replay-durations", ",".join(logs), "--step-log-vllm", str(tmp_path / "rep"))
+    for log, rep in zip(logs, resolve_logs(str(tmp_path / "rep"), 2)):
+        r = compare(log, rep)
         assert r["steps_a"] == r["steps_b"] == r["identical_steps"] > 0, r
 
 

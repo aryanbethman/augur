@@ -912,7 +912,7 @@ class Coordinator:
             for _ in range(4):
                 self._set_step_clock(eng, gpu_free_ns=self.now)
                 outputs, executed, step_ns = eng.step()
-                eng.stepped_at = self.now
+                eng.stepped_at = (self.now, 1 + (eng.stepped_at[1] if eng.stepped_at[0] == self.now else 0))
                 self._start_transfers(eng)
                 self._poll_when_transfers_finish(eng)
                 if executed or step_ns or not eng.ctx.last_delivered or self._replay_holds(eng):
@@ -943,9 +943,13 @@ class Coordinator:
             return False
         # Async: when a step was just launched at this instant, the schedule logged now is that step's, not a next
         # one (a real engine blocked in a launch scheduled again only later, with the requests that arrived meanwhile).
-        # Synchronous: the engine has had its step at this instant (an empty one: a computed one takes time), so the log's
-        # next schedule is meant, too. A real loop sleeps 1 ms after an empty step.
-        launched_now = cost.k > 0 and starts[cost.k - 1] == self.now if eng.async_sched else eng.stepped_at == self.now
+        # Synchronous: the same once the engine has taken as many steps at this instant as the log has (empty ones: a
+        # computed one takes time). A real loop sleeps 1 ms after an empty step; augur's own can step again at once.
+        if eng.async_sched:
+            launched_now = cost.k > 0 and starts[cost.k - 1] == self.now
+        else:
+            at, taken = eng.stepped_at
+            launched_now = at == self.now and taken >= cost.schedules_at(at)
         at = cost.next_schedule_ns(self.now + 1 if launched_now else self.now)
         if at == self.now:
             return False
