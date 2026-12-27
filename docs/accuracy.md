@@ -1444,19 +1444,21 @@ the shared-KV term, and of its two ways to state prompts the better one per work
 
 | Workload | augur | LLMServingSim | BLIS | augur without shared-KV price |
 | --- | --- | --- | --- | --- |
-| OpenHands, test 7 | -3.9% | +7.6% | +9.0% | +7.6% |
-| GAIA, test 7 | +2.2% | -0.9% | +7.6% | +3.2% |
-| AgentX (Claude Code, lengths / 8) | +0.8% | +1.8% | +1.3% | +4.1% |
-| GAIA, test 5 | +0.5% | +2.5% | -6.7% | -0.1% |
-| OpenHands x 3, test 5 | -1.6% | +6.3% | +12.7% | +10.1% |
-| Mooncake tool-agent | +9.6% | +26.4% | +20.5% | +22.2% |
-| synthetic agents, test 3 | -3.6% | +21.7% | -29.0% | +21.4% |
-| synthetic agents, test 6 | -1.4% | +20.1% | -19.5% | +20.5% |
-| mean absolute, latency | 2.9% | 10.9% | 13.3% | 11.1% |
-| mean absolute, TTFT | 5.9% | 14.8% | 30.4% | 15.9% |
+| OpenHands, test 8 | -5.0% | +7.5% | +6.8% | +9.4% |
+| OpenHands, test 7 | -4.7% | +7.6% | +7.2% | +7.6% |
+| GAIA, test 7 | +1.4% | -0.9% | +6.6% | +2.9% |
+| AgentX (Claude Code, lengths / 8) | +1.7% | +1.8% | +0.4% | +2.4% |
+| GAIA, test 5 | -0.7% | +2.5% | -5.4% | -2.7% |
+| OpenHands x 3, test 5 | -2.6% | +6.3% | +11.6% | +8.9% |
+| Mooncake tool-agent | +7.7% | +26.4% | +19.0% | +20.7% |
+| synthetic agents, test 3 | -4.6% | +21.7% | -29.3% | +21.2% |
+| synthetic agents, test 6 | -1.7% | +20.1% | -20.7% | +19.9% |
+| mean absolute, latency | 3.3% | 10.5% | 11.9% | 10.6% |
+| mean absolute, TTFT | 6.0% | 13.9% | 28.8% | 15.7% |
 
-What augur has over the others here is the price of shared KV; without it, it does as well as LLMServingSim. Only the test 7 rows are blind
-for augur. On SWE-bench sessions with Qwen (section 3) BLIS and augur are both within about 1%; with a 16 GiB CPU tier BLIS is 10-12% off,
+What augur has over the others here is the price of shared KV; without it, it does as well as LLMServingSim. Only the test 8 row is blind for this
+version of augur; the test 7 rows were blind for the version before. Over those three rows alone the lead is smaller: latency 3.7% against 5.3%
+(LLMServingSim) and 6.8% (BLIS), and on TTFT LLMServingSim is ahead (4.5% against 5.5%; BLIS 19.3%). On SWE-bench sessions with Qwen (section 3) BLIS and augur are both within about 1%; with a 16 GiB CPU tier BLIS is 10-12% off,
 augur 2-3%.
 
 Traces: Mooncake (FAST'25, Apache-2.0), SemiAnalysis's cc-traces-weka-062126 (Apache-2.0), LMCache's agentic traces (CC-BY-4.0);
