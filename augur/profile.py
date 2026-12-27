@@ -304,6 +304,11 @@ class Work:
         except (OSError, ValueError, KeyError):
             return False
 
+    def newer_than(self, stage: str) -> bool:
+        """Whether another stage finished after ``stage`` did: a measurement added later is not in the profile yet."""
+        mine = self._marker(stage).stat().st_mtime_ns
+        return any(m.stat().st_mtime_ns > mine for m in self.root.glob("*.done.json"))
+
     def finish(self, stage: str, cmd, **extra) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         self._marker(stage).write_text(json.dumps({"cmd_sha256": self.digest(cmd), "cmd": list(cmd),
@@ -500,7 +505,7 @@ def run(a, stages: list[str], work: Path) -> int:
         steps.append(("convert", convert_command(a, variant, out, cluster_path if a.tp > 1 else None, prov_path)))
 
     for stage, cmd in steps:
-        if not dry and not a.force and state.done(stage, cmd):
+        if not dry and not a.force and state.done(stage, cmd) and not (stage == "convert" and state.newer_than(stage)):
             print(f"[{stage}] done before with the same arguments: skipped")
             continue
         if dry:

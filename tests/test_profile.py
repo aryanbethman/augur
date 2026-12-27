@@ -94,6 +94,12 @@ def test_resume_markers(tmp_path):
     assert not w.done("layers", cmd)
     w.finish("layers", cmd)
     assert w.done("layers", cmd) and not w.done("layers", cmd + ["--force"]) and not w.done("skew", cmd)
+    w.finish("convert", cmd)
+    os.utime(tmp_path / "layers.done.json", ns=(0, 0))
+    assert not w.newer_than("convert")
+    w.finish("decode", cmd)  # measured after the conversion: convert again
+    os.utime(tmp_path / "convert.done.json", ns=(1, 1))
+    assert w.newer_than("convert")
 
 
 def test_cluster_config_needs_hardware_numbers():

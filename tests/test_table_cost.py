@@ -366,6 +366,7 @@ def _decodes(*kv, shared=0):
 def _with(tmp_path, name, **entries):
     p = json.loads(gzip.decompress(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B").read_bytes()))
     p.pop("decode_attention", None)
+    p.pop("decode_step", None)
     p["shared_kv"].pop("long", None)
     p.update({k: v for k, v in entries.items() if k != "long"})
     if "long" in entries:
@@ -399,3 +400,15 @@ def test_long_contexts_share_with_their_own_slope(tmp_path):
     assert cost._shared_scale(4, 4 * 16384, 32768) == pytest.approx(1 - 0.6 * 0.5)
     mid = cost._shared_scale(2, 2 * 6000, 6000)
     assert min(short._shared_scale(2, 12000, 6000), 0.7) <= mid <= max(short._shared_scale(2, 12000, 6000), 0.7)
+
+
+def test_whole_decode_steps_shift_only_steps_of_decodes_alone(tmp_path):
+    whole = {"kv": [100, 500], "counts": [[1, 4], [1, 4]], "ns": [[0, -300], [0, -900]]}
+    cost, plain = TableCost(_with(tmp_path, "w", decode_step=whole)[1]), TableCost(_with(tmp_path, "p")[1])
+    less = lambda *kv: plain.step_ns(_decodes(*kv)) - cost.step_ns(_decodes(*kv))
+    assert (less(100), less(*[100] * 4), less(*[500] * 4), less(*[300] * 4)) == (0, 300, 900, 600)
+    assert less(*[9000] * 4) == 900 and less(*[500] * 9) == 900 and less(500, 500) == 300  # ends hold; linear in between
+    mixed = StepShape(seqs=_decodes(100, 100, 100, 100).seqs + (SeqWork(num_new=64, num_computed_before=0, is_decode=False),))
+    assert cost.step_ns(mixed) == plain.step_ns(mixed)
+    drafts = StepShape(seqs=tuple(SeqWork(num_new=3, num_computed_before=100, is_decode=True) for _ in range(4)))
+    assert cost.step_ns(drafts) == plain.step_ns(drafts)

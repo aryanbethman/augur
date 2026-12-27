@@ -38,6 +38,9 @@ The layer order, ``L`` and the table values are read from the profile file.
   padded to a CUDA-graph size, at more counts. With ``E(n, kv)`` = that table for ``n`` equal decodes, unequal ones cost
   ``E(n, mean) + a(n) * (E(n, max) - E(n, mean)) + b(n) * x * E(n, mean)``, where ``x`` is the share of the KV tokens
   that the longer half of the requests holds beyond an even split. It replaces the table and the skew cells there.
+* whole decode steps (optional ``decode_step`` entry, ``augur.profile_step``): a server runs a step of decodes alone, one
+  token each, as one CUDA graph. What it takes less than the sum above is added (it is negative), by number of requests and
+  mean KV length; linear in between, the end values outside.
 * tokens per decode (1 + drafts under speculative decoding): one attention table per profiled count; between two of
   them, and above the last two, the time is on the line through them.
 
@@ -459,6 +462,7 @@ class TableCost(RingTP):
         self._skew = p["skew"]
         self._shared = p.get("shared_kv") if shared_kv else None
         self._decode = None if lss_lookup else p.get("decode_attention")
+        self._whole = None if lss_lookup else p.get("decode_step")
         self._moe_exact = (moe or {}).get("exact", {})
         self._moe_balanced = (moe or {}).get("balanced", {})
         self._moe_dp = (moe or {}).get("dp", {})
@@ -551,6 +555,11 @@ class TableCost(RingTP):
             beyond = max(0.0, (top - (n + 1) // 2 * kv_mean) / (n * kv_mean))
             ns += (a0 + t * (a1 - a0)) * (equal(kv_max) - ns) + (b0 + t * (b1 - b0)) * beyond * ns
         return ns
+
+    def _whole_step_ns(self, n, kv_mean) -> int:
+        """A decode step on the server less the sum of its layers (``decode_step``, module docstring). Called by: step_ns."""
+        w = self._whole
+        return int(_clamped(w["kv"], [_clamped(c, ns, n) for c, ns in zip(w["counts"], w["ns"])], kv_mean))
 
     def _attention_ns(self, layer, pc, key, n, kv_mean, kv_max, q, shared=0, top=0):
         """One attention call. A query length between two profiled ones, or above the last two, is on the line through
@@ -785,7 +794,7 @@ class TableCost(RingTP):
 
     def step_ns(self, shape: StepShape) -> int:
         batch = self._batch_key(shape)
-        pre, n_dec, dq, _, kv_max, _, _ = batch
+        pre, n_dec, dq, kv_mean, kv_max, _, _ = batch
         tokens = shape.forward_tokens
         rows = 0 if shape.dummy else len(shape.seqs)
         key = (*batch, tokens, rows)
@@ -810,6 +819,8 @@ class TableCost(RingTP):
         else:  # token ids in, sampled ids out: both in CPU memory ("REMOTE")
             ns += self.cpu_mem_latency_ns + int(self._in_bytes_per_token * tokens / self.cpu_mem_bw)
             ns += self.cpu_mem_latency_ns + int(self._out_bytes_per_seq * rows / self.cpu_mem_bw)
+        if self._whole is not None and n_dec and not pre and dq == 1:
+            ns = max(1, ns + self._whole_step_ns(n_dec, kv_mean))
         if len(self._cache) >= CACHE_MAX:
             self._cache.clear()
         self._cache[key] = ns
