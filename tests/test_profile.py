@@ -11,6 +11,7 @@ import pytest
 
 from augur import profile as P
 from augur.cost.profiles import default_fork
+from augur.profile_shared import cases
 
 FORK = default_fork()
 needs_fork = pytest.mark.skipif(not os.path.isdir(os.path.join(FORK, "workloads")),
@@ -122,6 +123,30 @@ def test_memory_stage_skips_without_enough_gpus(tmp_path, capsys):
     assert not (tmp_path / "m.json").exists()
 
 
+def test_shared_stage_measures_one_ranks_heads_and_ends_up_in_the_profile(tmp_path, monkeypatch):
+    a = args()  # TP 4
+    cfg = {"num_attention_heads": 80, "num_key_value_heads": 8, "hidden_size": 8192}
+    cmd = P.shared_command(a, cfg, tmp_path / "shared.csv")
+    assert cmd[cmd.index("--q-heads") + 1:] == ["20", "--kv-heads", "2", "--head-dim", "102"]
+    assert cmd[cmd.index("--grid") + 1] == "all"
+    assert P.shared_command(a, {}, tmp_path / "shared.csv") is None
+
+    ran = []
+    monkeypatch.setattr(P, "_run", lambda cmd, *rest: ran.append(cmd))
+    work, out = P.Work(tmp_path), tmp_path / "p.json.gz"
+    convert = lambda: P._convert(a, [], tmp_path, ["convert"], out, tmp_path / "c.json", tmp_path / "m", tmp_path / "pr", {}, work, "bf16")  # noqa: E731
+    convert()
+    assert ran == [["convert"]]  # not measured: the tables only
+    (tmp_path / "shared.csv").write_text("")
+    work.finish("shared", cmd)
+    convert()
+    assert ran[-1][2:] == ["augur.profile_shared", "fit", str(tmp_path / "shared.csv"), "--profile", str(out)]
+
+
+def test_all_shared_grids_at_once():
+    assert cases("all") == cases("main") + cases("second") + cases("third")
+
+
 def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
     fork = tmp_path / "fork"
     (fork / "profiler").mkdir(parents=True)
@@ -130,7 +155,7 @@ def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
     (fork / "profiler" / "core" / "skew.py").write_text("")
     cfg = fork / "configs" / "model" / "org"
     cfg.mkdir(parents=True)
-    (cfg / "m.json").write_text('{"model_type": "llama", "max_position_embeddings": 131072}')
+    (cfg / "m.json").write_text('{"model_type": "llama", "max_position_embeddings": 131072, "num_attention_heads": 32, "hidden_size": 4096}')
 
     def boom(*a, **k):
         raise AssertionError("dry run executed a command")
@@ -141,7 +166,7 @@ def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
                  "--work-dir", str(tmp_path / "w")])
     out = capsys.readouterr().out
     assert rc == 0 and "dry run: nothing executed" in out
-    for word in ("[memory] would run", "[layers] would run", "[skew] would run", "[convert] would run",
+    for word in ("[memory] would run", "[layers] would run", "[skew] would run", "[shared] would run", "[convert] would run",
                  "--attention-max-kv 32768", "--tp 1,4", "bf16-tp4.json.gz"):
         assert word in out
     assert not (tmp_path / "w").exists()

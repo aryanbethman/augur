@@ -6,7 +6,7 @@ few-shot header, a document); a block several of them read is served from the L2
 kernel finishes sooner.  ``augur.cost.tables`` prices that with a small model of the decode part of the attention
 time; this module measures the data it is fitted to and writes the fit into a profile.
 
-    python -m augur.profile_shared measure --out shots.csv [--grid main|second|third]     (GPU 0: one process, no TP)
+    python -m augur.profile_shared measure --out shots.csv [--grid all|main|second|third]     (GPU 0: one process, no TP)
     python -m augur.profile_shared fit shots.csv [more.csv ...] [--profile augur/profiles/<hw>/<model>/bf16-tp1.json.gz]
 
 ``measure`` times vLLM's own paged-attention kernel (flash-attn v2, as ``--attention-backend FLASH_ATTN`` runs it)
@@ -44,6 +44,8 @@ GRIDS = {  # (decodes, KV lengths, groups, shared fractions)
 
 def cases(grid: str) -> list[tuple[int, int, int, int]]:
     """(nd, kv, G, P) shots of a grid: every (nd, kv) once with nothing shared, then each sharing layout."""
+    if grid == "all":
+        return [c for g in GRIDS for c in cases(g)]
     nds, kvs, groups, fracs = GRIDS[grid]
     out = []
     for nd in nds:
@@ -218,7 +220,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("measure", help="time shared and private decode batches on GPU 0")
     m.add_argument("--out", required=True)
-    m.add_argument("--grid", choices=sorted(GRIDS), default="main")
+    m.add_argument("--grid", choices=["all", *sorted(GRIDS)], default="main")
     m.add_argument("--q-heads", type=int, default=16)
     m.add_argument("--kv-heads", type=int, default=8)
     m.add_argument("--head-dim", type=int, default=128)
