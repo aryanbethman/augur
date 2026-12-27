@@ -3,6 +3,7 @@ existing fork profile with the measured provenance)."""
 
 import gzip
 import json
+from argparse import Namespace
 import os
 import subprocess
 
@@ -100,6 +101,18 @@ def test_cluster_config_needs_hardware_numbers():
     odd = P.build_parser().parse_args(["--model", "m/x", "--hardware", "A6000", "--tp", "2", "--link-bw", "32",
                                        "--npu-mem-bw", "768", "--hbm-gb", "48"])
     assert P.cluster_config(odd)["link_bw"] == 32
+
+
+def test_memory_stage_reads_the_start_that_finds_the_compile_cached(tmp_path, monkeypatch):
+    """The first start of a model compiles it, which raises peak activation (Qwen3-4B on an RTX 4060 Ti: 1.03 GiB against
+    0.56 from then on) and shrinks the KV cache vLLM allots; a server in use has the compile cached."""
+    logs = [LOG, LOG.replace("4.02 GiB for peak", "3.50 GiB for peak")]
+    monkeypatch.setattr(P, "_run", lambda *args: logs.pop(0))
+    monkeypatch.setattr(P, "fork_config_path", lambda fork, model: __file__)
+    monkeypatch.setattr(P, "probe_spec", lambda a, d: {})
+    a = Namespace(tp=1, fork="", model="m", gpu_memory_utilization=0.9, max_model_len=1, max_batch_tokens=1, max_num_seqs=1)
+    P._memory(a, [{"index": 0}], tmp_path, [], tmp_path / "s.json", tmp_path / "m.json", {}, P.Work(tmp_path))
+    assert json.loads((tmp_path / "m.json").read_text())["peak_activation_gib"] == 3.5
 
 
 def test_memory_stage_skips_without_enough_gpus(tmp_path, capsys):

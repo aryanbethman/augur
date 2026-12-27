@@ -9,7 +9,7 @@ stage from its CSVs):
   check    the GPU (nvidia-smi), vLLM, the fork, and the model's config.json (taken from the local Hugging Face
            cache; nothing is downloaded unless --allow-download)
   memory   vLLM's memory accounting for the model on this GPU (weights, non-torch, peak activation, CUDA graphs,
-           KV cache) from a short dummy-weight startup; needs N visible GPUs at TP N, else it is skipped.  Cheap,
+           KV cache) from two short dummy-weight startups (the first one compiles); needs N visible GPUs at TP N, else it is skipped.  Cheap,
            so it comes first: it also shows that the GPU, vLLM and the config work
   layers   the fork's profiler, dense / per-sequence / attention tables for TP 1 and N, over a grid that reaches
            --max-kv tokens of KV and --max-batch-tokens tokens per step (skew excluded: next stage)
@@ -525,6 +525,9 @@ def _memory(a, gpus, work, cmd, spec_path, mem_json, env, state) -> None:
         shutil.copyfile(fork_config_path(a.fork, a.model), cfg_dir / "config.json")
         spec_path.write_text(json.dumps(probe_spec(a, str(cfg_dir))))
         penv = dict(env, VLLM_LOGGING_LEVEL="INFO")
+        # Twice, reading the second: the first start of a model compiles it, which raises peak activation, and so
+        # shrinks the KV cache, only that once (Qwen3-4B on an RTX 4060 Ti: 1.03 GiB, then 0.56).
+        _run(cmd, ".", penv, work / "memory.log")
         text = _run(cmd, ".", penv, work / "memory.log")
     finally:
         shutil.rmtree(cfg_dir, ignore_errors=True)
