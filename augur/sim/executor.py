@@ -70,6 +70,7 @@ class SimContext:
     kv_block_bytes: int = 0  # KV bytes of one block on this rank, all layers
     new_recvs: list = field(default_factory=list)  # (req_id, blocks, remote_engine_id, remote_req_id)
     deliver_recving: set = field(default_factory=set)  # reported as finished_recving next step
+    same_step_recvs: set = field(default_factory=set)  # replay: pulls a step reports by itself, not the event of their end
     deliver_sending: set = field(default_factory=set)  # reported as finished_sending next step
     last_delivered: bool = False
     last_preempted: bool = False  # the last schedule preempted a request
@@ -352,6 +353,9 @@ class SimWorker:
                 r = rm.remote
                 self.ctx.new_recvs.append((rid, max(n_local - n_done, 0),
                                            r.engine_id if r else None, r.request_id if r else None))
+                if getattr(self.ctx.cost, "pull_end_ns", {}).get(call_id(rid), self.ctx.now_ns + 1) <= self.ctx.now_ns:
+                    self.ctx.deliver_recving.add(rid)
+                    self.ctx.same_step_recvs.add(rid)
         kvo = None
         forward_ready = self.ctx.now_ns
         if offload_meta is not None:

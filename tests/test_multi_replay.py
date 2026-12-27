@@ -8,6 +8,7 @@ import glob
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 
@@ -16,7 +17,7 @@ import pytest
 from augur.sim.coordinator import Coordinator, install_step_log_clock
 from augur.sim.engine import EngineSpec, SimEngine
 from augur.sim.models import model_dir
-from augur.sim.offload import OffloadLink
+from augur.sim.offload import POLLS_AT_STEP_END, OffloadLink
 from augur.sim.router import make_router
 from augur.trace.workload import Workload
 from augur.verify.replay import (ReplayCost, ReplayRouter, ReplayWorkload, compare, compare_runs, main,
@@ -82,6 +83,26 @@ def test_pd_replays_its_own_logs_exactly(tmp_path, sessions, mode):
     rows = assert_replays_exactly(tmp_path, sessions, SCHEDULING[mode], "--prefill-engines", "1",
                                   "--decode-engines", "1")
     assert {r["instance id"] for r in rows} == {"1"}
+
+
+@pytest.mark.parametrize("mode", SCHEDULING)
+def test_pd_replays_logs_named_as_a_real_servers(tmp_path, sessions, mode):
+    """Real servers wrap the ids of a call's two halves, and only their logs know how long each KV pull took: here the
+    replay is given a link 20 times as fast as the one the run was logged on."""
+    pd = ("--prefill-engines", "1", "--decode-engines", "1", SCHEDULING[mode])
+    run(tmp_path, sessions, "orig", *pd, "--pd-link-bw", "0.8", "--step-log-vllm", str(tmp_path / "orig"))
+    logs = resolve_logs(str(tmp_path / "orig"), 2)
+    for path in logs:
+        with open(path) as f:
+            text = re.sub(r'"([^"@]+@[pd])"', r'"cmpl-augur.\1.-0-8369cde2"', f.read())
+        with open(path, "w") as f:
+            f.write(text)
+    # augur's own log has no word of the pulls that vLLM 0.36 hears of as a step ends, so there the link must be the same
+    link = "0.8" if POLLS_AT_STEP_END else "16"
+    run(tmp_path, sessions, "rep", *pd, "--pd-link-bw", link, "--replay-durations", ",".join(logs), "--step-log-vllm", str(tmp_path / "rep"))
+    for real, rep in zip(logs, resolve_logs(str(tmp_path / "rep"), 2)):
+        r = compare(real, rep)
+        assert r["steps_a"] == r["steps_b"] == r["identical_steps"] > 0, r
 
 
 @pytest.mark.parametrize("mode", SCHEDULING)

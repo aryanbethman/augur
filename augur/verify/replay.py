@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -22,9 +23,15 @@ from augur.cost import StepShape
 from augur.trace.workload import Call, Session, Workload, call_id
 
 
+_REAL_PD_RID = re.compile(r'(?<=")[^"]*augur\.([^."]+@[pd])\.[^"]*(?=")')
+
+
 def read_log(path: str) -> list[dict]:
+    """A step log's events. The prefill and decode halves of a call, which a real server logs as
+    ``cmpl-augur.<call_id>@p.-0-<suffix>``, get augur's own names, ``<call_id>@p`` and ``@d``."""
     with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+        return [json.loads(_REAL_PD_RID.sub(r"\1", line) if "@p." in line or "@d." in line else line)
+                for line in f if line.strip()]
 
 
 def is_async(events: list[dict]) -> bool:
@@ -103,6 +110,16 @@ class ReplayCost:
     # call id -> the logged time of the schedule that first scheduled it. A structured-output request's grammar was
     # compiled by then (and not by the schedule before), which is all replay needs of the compile time.
     first_sched_ns: dict[str, int] = field(default_factory=dict)
+    # Prefill/decode, a decode engine's log. call id -> when the call reached it (a real proxy takes some time after the
+    # prefill), and an instant for its KV pull to end at, so that the step the log says reports it (_reported_at).
+    decode_add_ns: dict[str, int] = field(default_factory=dict)
+    pull_end_ns: dict[str, int] = field(default_factory=dict)
+    # The same for a prefill engine, which frees a call's blocks once it hears that they were pulled.
+    sent_ns: dict[str, int] = field(default_factory=dict)
+    # Where a step reports what ended while it ran (vLLM 0.36), a time is not enough: a replayed step can end some ms before
+    # the logged one. Index (in durations) of a step -> the calls whose pull, and whose sending, its output reported.
+    kv_reports: dict[int, tuple[list, list]] = field(default_factory=dict)
+    steps_done: int = 0
 
     def next_round_ns(self) -> int:
         if self.round_k >= len(self.rounds):
@@ -127,6 +144,7 @@ class ReplayCost:
 
     @classmethod
     def from_log(cls, path: str, t0: int | None = None) -> "ReplayCost":
+        from augur.sim.offload import POLLS_AT_STEP_END
         ev = read_log(path)
         t0 = min(e["t"] for e in ev) if t0 is None else t0
         st = steps(ev)
@@ -145,6 +163,13 @@ class ReplayCost:
             if e["ev"] == "sched":
                 for r in e["tok"]:
                     first_sched_ns.setdefault(call_id(r), e["t"] - t0)
+        pd = {"decode_add_ns": {call_id(e["rid"]): e["t"] - t0 for e in ev if e["ev"] == "add" and e["rid"].endswith("@d")},
+              **{field: {call_id(r): _reported_at(e, sched_t, ran, is_async(ev)) - t0
+                         for e in ev if e["ev"] == "upd" for r in e.get(key, ())}
+                 for field, key in (("pull_end_ns", "recv"), ("sent_ns", "sent"))}}
+        if POLLS_AT_STEP_END:
+            pd["kv_reports"] = {i: ([call_id(r) for r in u.get("recv", ())], [call_id(r) for r in u.get("sent", ())])
+                                for i, (_, u) in enumerate(st) if "recv" in u or "sent" in u}
         rec = [e for e in ev if e["ev"] == "round"]
         rounds, round_dummy = [e["dur"] for e in rec], [e["dummy"] for e in rec]
         round_start, round_sched, round_upd, sched_at, upd = [e["t"] - t0 for e in rec], [], [], None, None
@@ -179,7 +204,7 @@ class ReplayCost:
             return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
                        round_dummy=round_dummy, round_start=round_start, round_sched=round_sched,
                        round_upd=round_upd, add_round=add_round, rids=rids, kv_done_step=kv_done_step,
-                       first_sched_ns=first_sched_ns)
+                       first_sched_ns=first_sched_ns, **pd)
         d = []
         for i, (s, u) in enumerate(st):
             if u["left"] > 0 and i + 1 < len(st):
@@ -191,12 +216,22 @@ class ReplayCost:
         return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
                    round_dummy=round_dummy, round_start=round_start, round_sched=round_sched, round_upd=round_upd,
                    add_round=add_round, rids=rids, kv_done_step=kv_done_step,
-                   first_sched_ns=first_sched_ns)
+                   first_sched_ns=first_sched_ns, **pd)
 
     def reported_this_step(self, job_id: int) -> bool:
         """The logged worker reported offload job ``job_id`` in the step being replayed now (the last one priced).
         Called by: SimOffloadWorker (through SimEngine)."""
         return self.kv_done_step.get(job_id) == self.k - 1
+
+    def step_done(self) -> tuple[list, list]:
+        """A replayed step has ended: the calls whose KV pull, and whose sending, its output reports (0.36 only).
+        Called by: Coordinator._replay_reports."""
+        self.steps_done += 1
+        return self.kv_reports.get(self.steps_done - 1, ((), ()))
+
+    def reported_by_a_step(self, call_id: str, sending: bool) -> bool:
+        """Whether ``step_done`` will hand out the call. Called by: Coordinator._start_transfers."""
+        return any(call_id in r[sending] for r in self.kv_reports.values())
 
     def step_ns(self, shape: StepShape) -> int:
         if self.k >= len(self.durations):

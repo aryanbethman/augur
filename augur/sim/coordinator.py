@@ -353,7 +353,9 @@ class Coordinator:
 
     def _on_transfer_done(self, ev: _Event) -> None:
         d, d_rid, p, p_rid = ev.payload
-        if d_rid in d.core.scheduler.requests:  # else aborted before it asked for blocks: only the prefill side hears
+        if d_rid in d.ctx.same_step_recvs:
+            d.ctx.same_step_recvs.remove(d_rid)
+        elif d_rid in d.core.scheduler.requests:  # else aborted before it asked for blocks: only the prefill side hears
             d.ctx.deliver_recving.add(d_rid)
         if p is not None and p_rid is not None:
             p.ctx.deliver_sending.add(p_rid)
@@ -407,7 +409,9 @@ class Coordinator:
                         if not o.kv_transfer_params:
                             raise RuntimeError(f"{o.request_id}: prefill engine returned no kv_transfer_params")
                         # The proxy forwards to decode once it has this response.
-                        self._push(self.now, CAUSED_ARRIVAL, "decode_dispatch", (cid, o.kv_transfer_params))
+                        # (A replay: when the log has the call reaching the decode engine.)
+                        self._push(self._logged(cid, "decode_add_ns", self.now), CAUSED_ARRIVAL, "decode_dispatch",
+                                   (cid, o.kv_transfer_params))
                     continue
                 if not rec.token_times and o.new_token_ids and hasattr(self.router, "first_token"):
                     self.router.first_token(self._calls[cid], self.now)
@@ -655,6 +659,7 @@ class Coordinator:
                 eng.gpu_free_at = start + ns
                 eng.batch_finish.append(eng.gpu_free_at)
                 eng.batch_reports.append(eng.ctx.last_kv_report)
+                eng.batch_ran.append(bool(ns))
                 if ns:
                     self._log_step(eng, start, ns, eng.ctx.last_shape)
             launched = bool(eng.ctx.launches)
@@ -669,7 +674,10 @@ class Coordinator:
             # transfers done) reaches the scheduler only with this output.
             reported = eng.batch_reports.popleft()
             progressed = progressed or reported
+            ran = eng.batch_ran.popleft()
             if done_at == self.now:
+                if ran and self.pd:
+                    self._replay_reports(eng)
                 self._on_step_done(_Event(self.now, STEP_DONE, 0, "step_done", (eng, outputs)))
                 if not eng.core.scheduler.has_requests():
                     if eng.batch_finish:
@@ -684,7 +692,7 @@ class Coordinator:
                 progressed = False
                 continue
             eng.busy = True
-            self._push(done_at, STEP_DONE, "step_done", (eng, outputs))
+            self._push(done_at, STEP_DONE, "step_done" if ran else "empty_done", (eng, outputs))
             return
         raise RuntimeError("async engine loop did not settle")
 
@@ -904,6 +912,7 @@ class Coordinator:
             for _ in range(4):
                 self._set_step_clock(eng, gpu_free_ns=self.now)
                 outputs, executed, step_ns = eng.step()
+                eng.stepped_at = self.now
                 self._start_transfers(eng)
                 self._poll_when_transfers_finish(eng)
                 if executed or step_ns or not eng.ctx.last_delivered or self._replay_holds(eng):
@@ -934,7 +943,9 @@ class Coordinator:
             return False
         # Async: when a step was just launched at this instant, the schedule logged now is that step's, not a next
         # one (a real engine blocked in a launch scheduled again only later, with the requests that arrived meanwhile).
-        launched_now = eng.async_sched and cost.k > 0 and starts[cost.k - 1] == self.now
+        # Synchronous: the engine has had its step at this instant (an empty one: a computed one takes time), so the log's
+        # next schedule is meant, too. A real loop sleeps 1 ms after an empty step.
+        launched_now = cost.k > 0 and starts[cost.k - 1] == self.now if eng.async_sched else eng.stepped_at == self.now
         at = cost.next_schedule_ns(self.now + 1 if launched_now else self.now)
         if at == self.now:
             return False
@@ -1031,8 +1042,35 @@ class Coordinator:
                                    payload=payload, notify=True,
                                    rounding="ceil" if self.pd_link.contention == "decode" else "floor")
             else:
-                ns = self.pd_link.transfer_ns(nbytes)
-                self._push(self.now + ns, TRANSFER_DONE, "kv_pull", payload)
+                end = self.now + self.pd_link.transfer_ns(nbytes)
+                cid, src = self._cid(rid), payload[2]
+                sent = getattr(src.ctx.cost, "sent_ns", {}).get(cid) if src is not None else None
+                if sent is not None:  # replay: the prefill engine's own log says when it heard
+                    if not src.ctx.cost.reported_by_a_step(cid, sending=True):
+                        self._push(max(sent, self.now), TRANSFER_DONE, "kv_sent", (src, remote_rid))
+                    payload = (eng, rid, None, None)
+                if hasattr(eng.ctx.cost, "reported_by_a_step") and eng.ctx.cost.reported_by_a_step(cid, sending=False):
+                    eng.ctx.same_step_recvs.add(rid)  # by that step, not by the event pushed below
+                self._push(self._logged(cid, "pull_end_ns", end), TRANSFER_DONE, "kv_pull", payload)
+
+    @staticmethod
+    def _replay_reports(eng: SimEngine) -> None:
+        """Prefill/decode replay: a step that ran has ended; hand its output the transfers the log says it reported.
+        Called by: _drain, _step_async (not for empty steps)."""
+        step_done = getattr(eng.ctx.cost, "step_done", None)
+        if step_done is not None:
+            pulled, sent = step_done()
+            eng.ctx.deliver_recving.update(r for c in pulled if (r := c + "@d") in eng.core.scheduler.requests)
+            eng.ctx.deliver_sending.update(c + "@p" for c in sent)
+
+    def _logged(self, call_id: str, what: str, default: int) -> int:
+        """Prefill/decode replay: the time a decode engine's log gives for the call (ReplayCost.decode_add_ns or
+        pull_end_ns), not before now; ``default`` without one. Called by: _on_step_done, _start_transfers."""
+        for e in self.decode_engines:
+            t = getattr(e.ctx.cost, what, {}).get(call_id)
+            if t is not None:
+                return max(t, self.now)
+        return default
 
     def _advance_fabric(self) -> None:
         """Run the fabric to now; the PD pulls it finished are delivered (as a TRANSFER_DONE event would)."""
@@ -1080,9 +1118,13 @@ class Coordinator:
                 elif ev.prio == TRANSFER_DONE:
                     if ev.kind == "fabric":
                         self._on_fabric_event()
+                    elif ev.kind == "kv_sent":
+                        ev.payload[0].ctx.deliver_sending.add(ev.payload[1])
                     else:
                         self._on_transfer_done(ev)
                 else:
+                    if self.pd and ev.kind == "step_done":
+                        self._replay_reports(ev.payload[0])
                     self._on_step_done(ev)
             self._start_steps()
             caused = False

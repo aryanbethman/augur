@@ -13,7 +13,7 @@ decision is still vLLM's. Set ``AUGUR_STEP_LOG=<path>``; each process writes
     {"ev": "sched", "t": ns, "k": step, "tok": {rid: n}, "new": {rid: computed},
      "pre": [rid...]}
     {"ev": "upd",   "t": ns, "k": step, "out": {rid: n}, "fin": [rid...], "left": n,
-     "jobs": [id...], "recv": [rid...], "xfer": {"load": [bytes, s, n], "store": [...]}}
+     "jobs": [id...], "recv": [rid...], "sent": [rid...], "xfer": {"load": [bytes, s, n], "store": [...]}}
     {"ev": "abort", "t": ns, "rids": [rid...]}   (requests whose client disconnected)
     {"ev": "grammar", "t": ns, "rid": ..., "dur": ns}   (a real server: the pool thread compiled a structured-output
      request's grammar from ``t`` for ``dur``; this and the request's schedule are all replay needs of it)
@@ -225,6 +225,8 @@ def _kv_report(model_runner_output) -> dict:
         rec["jobs"] = sorted(worker_meta.completed_jobs)
     if kvo.finished_recving:
         rec["recv"] = sorted(kvo.finished_recving)
+    if kvo.finished_sending:
+        rec["sent"] = sorted(kvo.finished_sending)
     stats = getattr(worker_meta, "transfer_stats", None)
     if stats is not None and not stats.is_empty():
         rec["xfer"] = {"load": [stats.load.bytes, stats.load.time, len(stats.load.sizes)],
