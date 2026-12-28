@@ -236,13 +236,21 @@ class Workload:
     # holds the original's records, not its own: a cluster of hundreds of engines costs no more memory per session.
     replicas: int = 1
     replica_jitter_s: float = 5.0
+    # N > 0 (--group-prefix-tokens): every session (or flat request) belongs to one of ``prefix_groups`` groups, drawn from its
+    # name, and each of its prompts starts with the group's own N tokens: the system prompt of a product or team. Copies of
+    # a session draw their own group, so sharing crosses copies, which otherwise have no token in common.
+    group_prefix_tokens: int = 0
+    prefix_groups: int = 1
     int32_filler: bool | None = None  # filler ids fit 32 bits: LMCache and vLLM 0.34+ store them so. None: if vLLM needs it
     growing_sessions: bool = False  # filler prompts of one session are the starts of one text, as an agent's turns are
     defer_filler: bool = False  # --workers: leave drawing a prompt's filler ids to the worker (see _Deferred)
     _filler: _Filler = field(default_factory=_Filler)
     _generated: dict = field(default_factory=dict)
+    _group_heads: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        if self.group_prefix_tokens < 0 or self.prefix_groups < 1:
+            raise ValueError("--group-prefix-tokens must be 0 or more and --prefix-groups at least 1")
         if self.growing_sessions and not self.filler_vocab:
             raise ValueError("--growing-sessions needs --filler-vocab (ids drawn by name)")
         self._filler = _Filler(self.filler_vocab, _vllm_int32() if self.int32_filler is None else self.int32_filler)
@@ -295,6 +303,16 @@ class Workload:
                                          arrival_ns=int(d["arrival_time_ns"]))
                 n += 1
 
+    def _group_head(self, name: str) -> list[int]:
+        """The shared first tokens of the prompts of ``name`` (a session, or a flat request). Called by: make_call."""
+        if not self.group_prefix_tokens:
+            return []
+        g = zlib.crc32(name.encode()) % self.prefix_groups
+        if g not in self._group_heads:
+            self._group_heads[g] = _randranges(random.Random(zlib.crc32(f"group {g}".encode())), 1000,
+                                               self.filler_vocab or REPLICA_VOCAB, self.group_prefix_tokens)
+        return self._group_heads[g]
+
     def make_call(self, d: dict, call_id: str, session_id: str | None, index: int, arrival_ns: int,
                   shift: int = 0) -> Call:
         n_in = int(d["input_toks"])
@@ -302,13 +320,16 @@ class Workload:
         rec_in = list(d.get("input_tok_ids") or ())[:n_in]
         if shift:
             rec_in = [(t + shift) % REPLICA_VOCAB for t in rec_in]
+        head = self._group_head(session_id or call_id)
         if len(rec_in) < n_in:
             # the first ids of a name do not depend on how many are drawn, so a longer turn starts with a shorter one
             key = (session_id if self.growing_sessions and session_id is not None and not rec_in else call_id) + "/in"
             if self.defer_filler and self.filler_vocab:
-                rec_in = _Deferred(rec_in, key, n_in - len(rec_in), self.filler_vocab)
+                rec_in = _Deferred(head + rec_in, key, n_in - len(rec_in), self.filler_vocab)
             else:
-                rec_in += self._filler.ids(n_in - len(rec_in), key)
+                rec_in = head + rec_in + self._filler.ids(n_in - len(rec_in), key)
+        elif head:
+            rec_in = head + rec_in
         rec_out = list(d.get("output_tok_ids") or ())[:n_out] if self.recorded_outputs else []
         if shift:
             rec_out = [(t + shift) % REPLICA_VOCAB for t in rec_out]

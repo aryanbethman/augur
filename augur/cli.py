@@ -167,6 +167,11 @@ def _parser() -> argparse.ArgumentParser:
                    help="a session workload K times over, for a larger cluster: copy k of session S is S-r<k>, "
                         "arriving up to --replicate-jitter-s after S; copies share no prefix (workload.py)")
     p.add_argument("--replicate-jitter-s", type=float, default=5.0)
+    p.add_argument("--group-prefix-tokens", type=int, default=0, metavar="N",
+                   help="put a shared system prompt of N tokens before every prompt, one per group of sessions "
+                        "(--prefix-groups); copies of --replicate-sessions then share it too")
+    p.add_argument("--prefix-groups", type=int, default=1, metavar="G",
+                   help="how many different shared prompts; a session's is drawn from its name")
     p.add_argument("--workers", type=int, default=1,
                    help="run the engines in this many worker processes (same output as 1; needs the engines to be "
                         "independent: no --dp, prefill/decode engines, --contention on or replay)")
@@ -863,6 +868,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.profile_variant and a.cost == "fixed":
         print("augur: --profile-variant names a profile: it does not apply to --cost fixed", file=sys.stderr)
         return 2
+    if a.group_prefix_tokens and (a.replay_durations or a.replay_arrivals):
+        print("augur: --group-prefix-tokens changes the prompts, so it does not go with a replay", file=sys.stderr)
+        return 2
     if a.profile_variant and a.profile:
         print("augur: --profile (a --cost tables file) and --profile-variant (a fork folder) exclude each other",
               file=sys.stderr)
@@ -1012,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         workload = Workload(a.workload, max_entries=a.num_entries, recorded_outputs=not a.no_recorded_outputs,
                             filler_vocab=a.filler_vocab, output_tokens=a.replay_tokens, growing_sessions=a.growing_sessions,
                             replicas=a.replicate_sessions, replica_jitter_s=a.replicate_jitter_s,
+                            group_prefix_tokens=a.group_prefix_tokens, prefix_groups=a.prefix_groups,
                             int32_filler=int32_filler)
     router_options = dict(seed=a.router_seed, cache_threshold=a.router_cache_threshold,
                           balance_abs_threshold=a.router_balance_abs_threshold,

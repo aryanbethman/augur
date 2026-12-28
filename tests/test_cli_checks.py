@@ -167,3 +167,25 @@ def test_auto_cost_takes_the_shipped_tables_else_needs_a_fork_profile(tmp_path):
     with pytest.raises(FileNotFoundError, match="no step-time profile"):
         _pick_cost(a, (None, None))
     assert a.cost == "llmservingsim"
+
+
+def test_a_replay_refuses_a_group_prefix(capsys):
+    assert main(["--model", MODEL, "--workload", "unused", "--replay-durations", "unused", "--group-prefix-tokens", "64"]) == 2
+    assert "--group-prefix-tokens" in capsys.readouterr().err
+
+
+def test_copies_of_a_session_share_their_groups_prompt(tmp_path):
+    """One engine, 8 copies of a one-call session: only the group's 512 tokens can be found in the cache."""
+    trace = tmp_path / "s.jsonl"
+    ids = list(range(2000, 2064))
+    trace.write_text(json.dumps({"session_id": "s", "arrival_time_ns": 0,
+                                 "sub_requests": [{"input_toks": 64, "output_toks": 4, "input_tok_ids": ids}]}) + "\n")
+    def cached(*flags):
+        out = tmp_path / "o.csv"
+        r = augur("--workload", str(trace), "--replicate-sessions", "8", "--replicate-jitter-s", "60", "--output", str(out), *flags)
+        assert r.returncode == 0, r.stderr
+        with open(out) as f:
+            return sorted(int(row["cached_tokens"]) for row in csv.DictReader(f))
+    assert cached() == [0] * 8
+    assert cached("--group-prefix-tokens", "512") == [0] + [512] * 7
+    assert cached("--group-prefix-tokens", "512", "--prefix-groups", "1000") == [0] * 8
