@@ -570,7 +570,7 @@ class TableCost(RingTP):
         qs = sorted(by_q)
         i = min(max(bisect.bisect_left(qs, q), 1), len(qs) - 1)
         lo, hi = qs[i - 1], qs[i]
-        t_lo, t_hi = (self._attention_at(layer, pc, key, n, kv_mean, kv_max, k, shared) for k in (lo, hi))
+        t_lo, t_hi = (self._attention_at(layer, pc, key, n, kv_mean, kv_max, k, shared, top) for k in (lo, hi))
         return max(1, int(round(t_lo + (t_hi - t_lo) * (q - lo) / (hi - lo))))
 
     def _attention_at(self, layer, pc, key, n, kv_mean, kv_max, q, shared, top=0):

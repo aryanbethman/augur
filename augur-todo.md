@@ -60,8 +60,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
    (`--group-prefix-tokens`, `--prefix-groups`), and nine routers are compared on it at 16 engines (docs/accuracy.md section 11). Open: larger
    runs, and the default cache-aware router's collapse with few system prompts on real engines.
-7. [ ] **Drafts and uneven contexts:** between two profiled query lengths, `_attention_ns` prices the one-token end without the
-   long-half term of `decode_attention` (`top` is not passed on). Speculative runs with uneven contexts only.
+7. [ ] **Drafts and uneven contexts:** agents with speculative decoding were never run for real, and the price of an uneven batch jumps by 15-20%
+   from one to two query tokens per request (5% when even). Probe and real runs under way (2026-12-29).
 8. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not
    priced (in batches of 3 to 7 it matters who runs side by side); prefill chunks that read a shared prefix are not discounted.
    The finer grid and the decode measurements (`augur.profile`, stages layers and decode) exist for Qwen3-1.7B on the RTX 4060 Ti only.
