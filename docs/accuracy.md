@@ -1531,6 +1531,35 @@ locked first; two repetitions, fresh servers per run, no failed call. Mean laten
   `--kv-events-config`, and requests without a body field it does not know (our client sent `request_id`; it now uses the `X-Request-Id` header).
   The counter `vllm_router_kv_placement_lookups_total` on port 29000 shows whether lookups hit.
 
+**How much of these runs is chance.** The same simulations with every arrival moved by up to 50 ms, eight times each (mean, range):
+
+| System prompts, router | Latency, s | TTFT, s | Prompt tokens cached | Cached in the two real runs |
+| --- | --- | --- | --- | --- |
+| One, default | 51.7 (51.5-51.9) | 33.8 (33.6-34.0) | 63.2% (62.8-63.5) | 63.1, 63.4% |
+| One, kv-aware | 18.5 (18.0-18.8) | 4.4 (4.2-4.5) | 77.1% (76.1-78.6) | 77.2, 74.5% |
+| One, round-robin | 21.2 (20.4-22.2) | 8.2 (6.1-10.1) | 73.2% (69.8-76.6) | 70.7, 72.4% |
+| Four, default | 21.3 (21.2-21.3) | 7.1 (7.0-7.4) | 72.7% (72.3-73.1) | 72.1, 72.5% |
+| Four, kv-aware | 22.0 (21.6-22.6) | 8.0 (7.5-8.6) | 70.8% (69.9-71.5) | 70.1, 68.1% |
+| Four, round-robin | 27.7 (26.9-28.5) | 15.4 (13.9-17.0) | 64.8% (61.4-69.5) | 61.3, 64.1% |
+
+A single round-robin run says little about TTFT here. Every real latency lies above
+augur's whole range, so augur being too fast is not chance.
+
+**Routers with shared prompts at 1,024 GPUs (simulated, one run each).** Llama-3.1-70B on 4 H100s per engine, 256 engines, 3,200 SWE-bench sessions (48,960 calls), an 8,192-token system
+prompt per group of sessions. 99.7% of the steps lie beyond the H100 profile, which has no shared-KV price either: read the order, not the milliseconds.
+
+| System prompts, router | TTFT mean / p99, ms | TPOT, ms | Prefix hits | Engine steps |
+| --- | --- | --- | --- | --- |
+| 4, default | 595 / 4,538 | 60 | 94.2% | 1.61 million |
+| 4, thresholds 4 and 1.0 | 958 / 5,472 | 61 | 89.9% | 1.60 million |
+| 4, kv-aware | 461 / 1,645 | 56 | 94.5% | 1.63 million |
+| 64, default | 591 / 2,226 | 88 | 95.1% | 0.40 million |
+| 64, thresholds 4 and 1.0 | 1,246 / 8,934 | 65 | 86.2% | 1.61 million |
+| 64, kv-aware | 441 / 1,389 | 56 | 94.7% | 1.66 million |
+
+kv-aware is best in both cases. The thresholds that repaired the default on two engines have the worst TTFT here: they give up prefix hits. With 64 prompts the default runs a quarter of the steps of the
+others, as if one engine per prompt did the work and the other 192 stood idle.
+
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
 nothing are priced within 0.4%. Steps with sharing are 5.9% too fast, steps with a chunk of 1,900 tokens or more 3.7%, all steps 4.7%. Measured on the kernel
 alone, with made-up batches:
