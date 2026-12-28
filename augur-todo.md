@@ -60,8 +60,9 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
    prompt is shown on two real engines (docs/accuracy.md section 11). Open: larger runs; augur is 1-11% too fast in those real runs.
-7. [ ] **Drafts and uneven contexts:** agents with speculative decoding were never run for real, and the price of an uneven batch jumps by 15-20%
-   from one to two query tokens per request (5% when even). Probe and real runs under way (2026-12-29).
+7. [ ] **The saving from shared KV is too large beside prefill chunks and for unequal contexts:** agents with long contexts come out 3-6% too fast. Both effects are
+   measured, two corrections failed on recorded runs (docs/accuracy.md section 11, branch `shared-kv-corrections`). Next: measure the attention price with little KV
+   before the chunk (4-7% too high with nothing shared), fix that first, then test the corrections again.
 8. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not
    priced (in batches of 3 to 7 it matters who runs side by side); prefill chunks that read a shared prefix are not discounted.
    The finer grid and the decode measurements (`augur.profile`, stages layers and decode) exist for Qwen3-1.7B on the RTX 4060 Ti only.

@@ -1524,13 +1524,30 @@ locked first; two repetitions, fresh servers per run, no failed call. Mean laten
 
 - **With one system prompt the default leaves a GPU idle:** all 765 calls went to one engine in both runs, 2.8 and 2.6 times slower than kv-aware (augur:
   2.7). With four prompts it is as good as kv-aware. This is two engines and one trace; the size of the loss at 16 engines is simulated.
-- **augur is too fast in all 14 runs,** by 6.7% on average for latency and 11.7% for TTFT. Part of it: in steps with a full prefill chunk most of the gain from
-  shared KV is lost on the GPU, and augur still counts it.
+- **augur is too fast in all 14 runs,** by 6.7% on average for latency and 11.7% for TTFT. The cause is known, the fix is not (next paragraph).
 - **kv-aware turns itself off without a warning.** Our first kv-aware runs routed by load alone (21.4 s with one prompt, 28.9 s with four, no better than
   round-robin there), and we found it only because augur disagreed by 25%. The router needs all of: engines with
   `--prefix-caching-hash-algo sha256_cbor`, `PYTHONHASHSEED` unset, `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0`, a `topic` and a `replay_endpoint` in
   `--kv-events-config`, and requests without a body field it does not know (our client sent `request_id`; it now uses the `X-Request-Id` header).
   The counter `vllm_router_kv_placement_lookups_total` on port 29000 shows whether lookups hit.
+
+**Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
+nothing are priced within 0.4%. Steps with sharing are 5.9% too fast, steps with a chunk of 1,900 tokens or more 3.7%, all steps 4.7%. Measured on the kernel
+alone, with made-up batches:
+
+- **Beside a prefill chunk few decodes gain from sharing.** Beside a 2,032-token chunk 2 to 4 requests keep 0-10% of the saving; with contexts of 3,000 tokens and more it
+  comes back at about 25 to 30 requests, with shorter ones later. Whether the chunk reads the shared blocks too makes no difference. augur counts the whole saving.
+- **Requests of unequal context share less well.** Over 541 random batches of 2 to 32 requests the price is right with nothing shared (bias -0.1%, mean error 1.5%) and 4.3% too
+  low with sharing; the loss grows with the spread of the contexts, not with who stands next to whom or with the number of prompts. Above about 16 requests it is gone.
+
+Corrections for both, fitted to the kernel only, bring the steps of the router runs from 4.7 to 0.7% too fast. They were tested on 159 recorded real runs under a rule fixed first (the mean
+latency error falls and no run gets worse by more than 1 point) and failed twice. The better form of the first one alone improves agents with long contexts (OpenHands -5.3 to -2.9%) but makes
+14 of the 70 runs it changes worse, up to 5.8 points, and the mean error goes from 2.47 to 2.59%. A likely reason: with little KV before the chunk the price is 4-7% too high with nothing shared, which hides the
+missing loss in runs of short requests. The price is unchanged; code and measurements are on the branch `shared-kv-corrections`.
+
+**Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
+-0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
+it (9% off for a single batch).
 
 **Against Dooly** (commit 2efefd1, profiled on this GPU by its own tools: batches to 128, contexts to 8,192). Prefix caching off and synchronous,
 which is what its command line models. Predictions locked, two real runs per workload. Its command line cannot set the KV cache size (it
