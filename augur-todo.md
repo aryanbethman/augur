@@ -58,8 +58,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    which of them the attention kernel runs side by side; the price only knows how much is shared in all.
 5. [ ] **The front end:** about 4 ms too slow at light load since the host runs at full CPU speed; a disconnect takes 0.3 ms, not 3.4.
 6. [ ] **Shared CXL pool runs again** (64, 256 and 1,024 engines) with the pool fix of 2026-12-27.
-7. [ ] **Sharing between sessions at scale:** `--replicate-sessions` shifts every copy's token ids, so copies share nothing, not
-   even a system prompt. Large runs therefore hold less shared KV than a real cluster; keep a common prefix across copies.
+7. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
+   (`--group-prefix-tokens`, `--prefix-groups`). Open: large runs with it, and routers compared on them.
 8. [ ] **Drafts and uneven contexts:** between two profiled query lengths, `_attention_ns` prices the one-token end without the
    long-half term of `decode_attention` (`top` is not passed on). Speculative runs with uneven contexts only.
 9. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not

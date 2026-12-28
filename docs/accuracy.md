@@ -12,8 +12,8 @@ augur's error has two independent sources, checked separately:
 
 Hardware for the real runs, unless a section says otherwise: one RTX 4060 Ti,
 vLLM 0.33.0, Qwen3-1.7B, `max_num_seqs` 128, 2,048-token budget, prefix caching
-and chunked prefill on. Section 9 has the newest: blind tests, Qwen3-4B,
-prefill/decode, vLLM 0.36.
+and chunked prefill on. Sections 9 to 11 have the newest: blind tests,
+Qwen3-4B, prefill/decode, vLLM 0.36, agents, Dooly, 16,384 GPUs.
 
 ## 1. Decisions: identical to vLLM
 
@@ -1466,6 +1466,69 @@ augur 2-3%.
 
 Traces: Mooncake (FAST'25, Apache-2.0), SemiAnalysis's cc-traces-weka-062126 (Apache-2.0), LMCache's agentic traces (CC-BY-4.0);
 `scripts/agent_traces.py` turns them into workloads.
+
+## 11. Sharers in one batch, Dooly, and agents at scale (2026-12-28)
+
+**Requests that share a prompt decode faster together, on a real GPU.** RTX 4060 Ti, Qwen3-1.7B, vLLM 0.33, synchronous. The same requests in
+two orders, every shared prompt cached beforehand: *grouped*, where the running batch reads one shared prompt, and *mixed*, where it reads
+as many different ones as possible. Three alternating pairs, a fresh server per run; augur's predictions and the decision rule were locked first.
+
+| Case | Mixed, ms per token | Grouped | Real gain, each pair | augur's prediction |
+| --- | --- | --- | --- | --- |
+| 8 running, 8 prompts of 8,192 tokens | 42.87 | 27.87 | 35.0 / 35.0 / 35.0% | 43.46 to 28.13, 35.3% |
+| 32 running, 4 prompts of 2,048 tokens | 30.10 | 30.01 | 0.4 / 0.3 / 0.2% | 30.34 to 29.93, 1.4% |
+
+Hit rates are the same within each pair (98.46 and 94.12%), nothing was preempted, and every full batch held 8 (or 4) prompts when mixed and one
+when grouped. The batches are arranged by hand and all requests are equally long, so this shows the effect, not what a router would gain. The
+kernel effect itself is known (ChunkAttention, 2024).
+
+**Against Dooly** (commit 2efefd1, profiled on this GPU by its own tools: batches to 128, contexts to 8,192). Prefix caching off and synchronous,
+which is what its command line models. Predictions locked, two real runs per workload. Its command line cannot set the KV cache size (it
+assumes 39,789 blocks for the 1.7B and 30,947 for the 4B; the server has 5,480 and 2,288), so it is also scored with the real size.
+Mean absolute error, TTFT / TPOT / latency:
+
+| | Qwen3-1.7B, 4 workloads | Qwen3-4B, 3 workloads |
+| --- | --- | --- |
+| augur | 5.3 / 1.6 / 2.1% | 10.1 / 2.9 / 3.2% |
+| Dooly as shipped | 41.6 / 24.4 / 30.5% | 44.5 / 13.8 / 28.7% |
+| Dooly with the real KV size | 29.8 / 24.2 / 27.8% | 27.5 / 19.3 / 23.0% |
+
+- **Why:** Dooly times each operation alone, so a weight matrix under the GPU's 32 MB L2 cache is read from it: 780-1,010 GB/s, where the memory
+  gives at most 288. In a real step the rest of the model has pushed it out. Counting those weights at memory speed takes a decode step of 4
+  requests from 11.2 to 14.9 ms (real 16.0, with about 1 ms of CPU) on the 1.7B and from 27.3 to 32.1 (real 33.3) on the 4B. Larger
+  batches have a further gap that is not explained.
+- **This is not Dooly's accuracy in general.** Its paper reports under 5% (TTFT) and 8% (TPOT) on A100 and H100 with larger models, where most
+  weights do not fit the cache. augur's profile was developed on this GPU, and these workloads (with caching on) were used in earlier tests.
+- **A prediction that failed:** we expected Dooly's error to be clearly smaller on the 4B. Per step it is (-18 against -30% at 4 requests), end to
+  end barely; two of the 4B's four matrix groups still fit the cache, one by 2 MB.
+- **augur's worst number:** TTFT +25% on light chat with the 4B. 15 of 300 calls make 76% of it, in one episode where the KV cache filled up; the
+  two real runs differ by 9.6% there.
+
+**Speed on agents, prefix caching on.** SWE-bench sessions at 0.2 per second per GPU, one run each. augur with 16 workers, BLIS one process (its
+own H100 step times, so its steps differ by about 10%). Wall s / peak memory GB:
+
+| GPUs | augur | BLIS |
+| --- | --- | --- |
+| 16 | 14 / 2.1 | 5 / 0.6 |
+| 64 | 33 / 2.2 | 23 / 2.1 |
+| 256 | 101 / 3.0 | 120 / 8.1 |
+| 1,024 | 361 / 6.1 | 893 / 37.9 |
+| 4,096 | 1,475 / 17.1 | stopped at 85 GB after 48 min |
+
+BLIS uses about 4x less CPU (888 against 3,659 s at 1,024 GPUs). With prefix caching off, against LLMServingSim: 11 against 189 s at 16 GPUs, 23
+against 843 at 64, 68 against 4,272 at 256 (17x, 37x, 63x; in CPU time 4x, 6x, 8x). LLMServingSim needs less memory (0.9 against 2.7 GB at 256).
+
+**16,384 GPUs with vLLM's scheduler.** Llama-3.1-70B on 4 H100s per engine, 4,096 engines, 51,200 SWE-bench sessions, 783,360 calls, 16 workers:
+
+| | Cache-aware | Round-robin |
+| --- | --- | --- |
+| Wall time, engine steps | 30 min, 28.6 million | 35 min, 24.8 million |
+| Prefix hits | 88.1% | 0.2% |
+| TTFT / TPOT, mean ms | 400 / 50 | 2,098 / 108 |
+
+At 1,024 GPUs the same runs give 394 / 50 and 2,059 / 107 ms in under 3 minutes. Two limits: 96-97% of the steps lie beyond the H100 profile and are
+extrapolated, and copies of a session share no tokens, so nothing here can show sharing between sessions. For that, `--group-prefix-tokens N` and
+`--prefix-groups G` now put a shared system prompt before every prompt, one per group of sessions.
 
 ## Modeled, not yet checked against real vLLM
 
