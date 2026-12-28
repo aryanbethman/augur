@@ -1366,18 +1366,30 @@ augur's step price for both, without the shared-KV term, which BLIS's batches ca
 With the same price the two are equally good, and on multi-turn BLIS is closer. What augur has over it here is that it knows which
 requests read the same blocks, and prices that. LLMServingSim's latency errors on the first four workloads were +2, +3, +7 and +35%.
 
-**Shared CXL memory** (`--kv-tier-shared-by N`, `--kv-tier-pool-gbps G`: N engines' caches in one pool, behind one port). Simulated only;
-the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). **The shared-pool numbers below are to be measured
-again:** until 2026-12-27 an engine with a queue on its own link also kept the pool from the other engines while the pool was
-idle (one 60 MB chunk behind 100 of another engine's: 100 ms instead of 1 ms), so with `--kv-tier-pool-gbps` they make sharing
-look worse than the model says. Private tiers do not go through that code. 16 engines, SWE-bench sessions, mean TTFT:
-- Light load, round-robin: a shared pool cuts 580-619 ms to 207-221 (hit rate 17 to 88%): any engine finds any session's KV.
-  With cache-aware routing (about 142 ms) it changes nothing.
-- 25 sessions per engine, cache-aware, at 64 engines: no CXL 357 ms, private 285, shared by 16 281, shared by 64 268; p99 4.1 / 2.5 /
-  2.5 / 2.0 s. At 256 engines 341 / 275 / 272 / 284 ms. Private CXL cuts the mean by about 20% and the p99 by about 40%. Whether
-  sharing the pool adds to that is open until the runs are repeated.
-- 50 per engine: the CPU cache in front of it decides. At 4 / 16 / 32 GiB of CPU cache, CXL takes 19.2 / 15.0 / 10.2 s to
-  14.6 / 10.1 / 10.1 s. The pool's size (32 to 128 GiB) makes no difference.
+**Shared CXL memory** (`--kv-tier-shared-by N`, `--kv-tier-pool-gbps G`: N engines' caches in one pool, behind one port). Simulated only, one run
+each; the device numbers are LLMServingSim's example values (60 GB/s, 250 ns). Qwen3-1.7B on the RTX 4060 Ti, SWE-bench sessions, 25 per
+engine, 4 GiB of CPU cache and 64 GiB of CXL per engine. Run again on 2026-12-28 with the pool fix of 2026-12-27, which only touches pools with
+`--kv-tier-pool-gbps`. Mean TTFT / p99 TTFT in s / mean latency in s:
+
+| Router, engines | No CXL | Private | Shared by 16 | Shared by 64 |
+| --- | --- | --- | --- | --- |
+| cache-aware, 64 | 0.37 / 4.4 / 7.7 | 0.29 / 2.6 / 7.3 | 0.28 / 2.1 / 7.2 | 0.27 / 2.0 / 7.2 |
+| cache-aware, 256 | 0.35 / 3.8 / 7.6 | 0.27 / 2.2 / 7.2 | 0.28 / 2.3 / 7.3 | 0.28 / 2.2 / 7.2 |
+| cache-aware, 1,024 | 0.35 / 3.9 / 7.6 | 0.28 / 2.2 / 7.2 | 0.28 / 2.2 / 7.2 | 0.29 / 2.3 / 7.2 |
+| round-robin, 64 | 4.2 / 28 / 15.1 | 3.8 / 28 / 14.5 | 3.1 / 39 / 10.7 | 3.4 / 58 / 9.7 |
+| round-robin, 256 | 4.4 / 33 / 15.1 | 4.3 / 31 / 15.0 | 3.4 / 24 / 13.1 | 3.3 / 45 / 10.8 |
+
+- **Private CXL helps agents at every size:** with cache-aware routing the mean TTFT falls by 21-23%, the p99 by 41-42%, latency by about 5%.
+- **Sharing the pool adds nothing when the router brings a session back to its engine.** The 3-6% better mean TTFT at 64 engines does not repeat at
+  256 or 1,024 (0-4% worse).
+- **It helps when calls land anywhere.** Round-robin's latency falls by 26-33% at 64 engines and 13-28% at 256 against private CXL, as any engine
+  of the pool finds the session's KV (hit rate 7.5 to 81% at 64 engines, 2 to 62% at 256, shared by 64). The price is the tail: with 64
+  engines on one port the p99 TTFT goes from 28 to 58 s and from 31 to 45 s.
+- **A better router is worth more than the pool:** cache-aware without any CXL (7.6 s) beats round-robin with the best pool (9.7 and 10.8 s).
+- At 12.5 sessions per engine (16 engines, 16 GiB of CXL each) a shared pool cuts round-robin's mean TTFT from 554-653 ms to 211 (hit rate 16-23
+  to 88%); cache-aware needs no CXL there (140 ms).
+- At 50 per engine (16 engines, cache-aware) the CPU cache in front decides: with 4 / 16 / 32 GiB of it, CXL takes the mean TTFT from 19.2 / 15.1 /
+  10.3 s to 14.8 / 10.2 / 10.2, private or shared. The size of the CXL (32 to 128 GiB per engine) makes no difference.
 
 ## 10. Long documents, agents, and the comparison on agentic traces (2026-12-27)
 
@@ -1479,8 +1491,22 @@ as many different ones as possible. Three alternating pairs, a fresh server per 
 | 32 running, 4 prompts of 2,048 tokens | 30.10 | 30.01 | 0.4 / 0.3 / 0.2% | 30.34 to 29.93, 1.4% |
 
 Hit rates are the same within each pair (98.46 and 94.12%), nothing was preempted, and every full batch held 8 (or 4) prompts when mixed and one
-when grouped. The batches are arranged by hand and all requests are equally long, so this shows the effect, not what a router would gain. The
+when grouped. The batches are arranged by hand and all requests are equally long, so this shows the effect, not what a router would gain (next paragraph). The
 kernel effect itself is known (ChunkAttention, 2024).
+
+**A router that uses sharing gains little.** `--router sharing-aware` (`augur/sim/share_router.py`) sends a call where it adds the least waiting,
+with a step's time as a straight line in calls, distinct KV tokens and KV tokens read again. The line is fitted to the GPU's profile (mean error
+1.7% for Qwen3-1.7B, 1.9% for the 4B). Simulated: 16 engines, SWE-bench sessions, 6 to 25 per engine, 4 to 64 shared prompts of 2,048 to 16,384
+tokens, 27 cells, one run each; settings and rule fixed first. Mean latency against the best of round-robin, least-loaded, kv-aware and
+cache-aware at six load thresholds, the best picked per cell:
+
+- **4.3% lower on average at 8,192 tokens and above, 10% or more in 1 of 18 cells.** The rule asked for 10% in most cells, so this is no result to
+  build on. Three cells are worse by 3.9, 4.6 and 16.8%, all at the highest load.
+- Pricing shared KV is worth 4.1% of latency there, against the same router that counts every KV token as distinct. A router that
+  finds the engine holding the prompt already puts most sharers together.
+- **vLLM Router's default does badly with few system prompts.** At 4 prompts on 16 engines, cache-aware as shipped is 1.9 to 9.0 times slower than
+  kv-aware, the best baseline in 19 of the 27 cells: all calls with one prompt go to one engine until it has 64 more in flight than the
+  emptiest. A lower threshold repairs most of it, but the best one ranges from 2 to 64 between cells. Not yet shown on real engines.
 
 **Against Dooly** (commit 2efefd1, profiled on this GPU by its own tools: batches to 128, contexts to 8,192). Prefix caching off and synchronous,
 which is what its command line models. Predictions locked, two real runs per workload. Its command line cannot set the KV cache size (it
