@@ -40,7 +40,7 @@ def test_dropped_connections_are_recorded_and_the_results_still_written(tmp_path
 
 def test_a_timeout_fails_only_its_call(tmp_path):
     class TimedOut:
-        def post(self, url, json):
+        def post(self, url, json, headers):
             raise TimeoutError("no response")
 
     workload = Workload(trace(tmp_path, 1), filler_vocab=1000 + 1)
@@ -80,3 +80,20 @@ def test_a_call_given_up_closes_its_connection_and_ends_its_session(tmp_path):
     client, rec = asyncio.run(go())
     assert [(r.call_id, len(r.token_times)) for r in rec.cancelled] == [("s#0", 1)] and not rec.done and not client.failed
     assert closed == [True]
+
+
+def test_the_call_id_travels_in_a_header_not_in_the_body(tmp_path):
+    """vLLM reads both; the vLLM Router gives no cache credit to a request whose body has a field it does not know."""
+    sent = []
+
+    class Refuses:
+        def post(self, url, json, headers):
+            sent.append((json, headers))
+            raise TimeoutError("no response")
+
+    workload = Workload(trace(tmp_path, 1), filler_vocab=1000 + 1)
+    client = Client("http://unused", "m", workload, None)
+    asyncio.run(client._send(Refuses(), next(iter(workload.entries()))))
+    body, headers = sent[0]
+    assert headers == {"X-Request-Id": "augur.req_0."}
+    assert "request_id" not in body

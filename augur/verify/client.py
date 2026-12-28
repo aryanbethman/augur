@@ -65,7 +65,9 @@ class Client:
         self._ids += 1
         body = {"model": self.model, "prompt": call.prompt_ids, "max_tokens": call.output_toks,
                 "min_tokens": call.output_toks, "ignore_eos": True, "temperature": 0.0,
-                "stream": True, "return_token_ids": True, "request_id": f"augur.{call.call_id}."}
+                "stream": True, "return_token_ids": True}
+        # in a header: the vLLM Router gives no cache credit to a body with a field it does not know, such as request_id
+        headers = {"X-Request-Id": f"augur.{call.call_id}."}
         if call.structured is not None:  # the call ends at its grammar's stop token, or at max_tokens
             body.update(min_tokens=0, ignore_eos=False, structured_outputs=call.structured)
         if call.priority:  # a server on the fcfs policy refuses any priority, so only send one that was set
@@ -77,13 +79,13 @@ class Client:
                 self.failed.append((call.call_id, f"prefill: {type(e).__name__}: {e}"))
                 return
             rec.prefill_done_ns = self._now()
-            body["request_id"] = f"augur.{call.call_id}@d."
+            headers["X-Request-Id"] = f"augur.{call.call_id}@d."
         generated: list[int] = []
         limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
         patience = asyncio.timeout(min(limits) / 1e9 if limits else None)
         try:
             async with patience:  # leaving the block closes the connection, on which the server aborts the request
-                async with http.post(self.url, json=body) as resp:
+                async with http.post(self.url, json=body, headers=headers) as resp:
                     if resp.status != 200:
                         self.failed.append((call.call_id, f"HTTP {resp.status}: {(await resp.text())[:200]}"))
                         return
@@ -118,10 +120,10 @@ class Client:
     async def _prefill(self, http: aiohttp.ClientSession, call: Call, body: dict) -> dict:
         """Prefill/decode: one token from the prefill server, as vLLM's proxy asks for it; returns what the decode server
         needs to pull the KV. Called by: _send_now."""
-        ask = {**body, "stream": False, "max_tokens": 1, "min_tokens": 1, "request_id": f"augur.{call.call_id}@p.",
+        ask = {**body, "stream": False, "max_tokens": 1, "min_tokens": 1,
                "kv_transfer_params": {"do_remote_decode": True, "do_remote_prefill": False, "remote_engine_id": None,
                                       "remote_block_ids": None, "remote_host": None, "remote_port": None}}
-        async with http.post(self.prefill_url, json=ask) as resp:
+        async with http.post(self.prefill_url, json=ask, headers={"X-Request-Id": f"augur.{call.call_id}@p."}) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:200]}")
             params = (await resp.json()).get("kv_transfer_params")

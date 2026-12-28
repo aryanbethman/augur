@@ -111,7 +111,7 @@ def test_client_sends_priority_only_when_the_workload_has_one(tmp_path):
     sent = []
 
     class Capture:
-        def post(self, url, json):
+        def post(self, url, json, headers=None):
             sent.append(json)
             raise TimeoutError
 
