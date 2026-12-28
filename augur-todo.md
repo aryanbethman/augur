@@ -58,8 +58,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    which of them the attention kernel runs side by side; the price only knows how much is shared in all.
 5. [ ] **The front end:** about 4 ms too slow at light load since the host runs at full CPU speed; a disconnect takes 0.3 ms, not 3.4.
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
-   (`--group-prefix-tokens`, `--prefix-groups`), and nine routers are compared on it at 16 engines (docs/accuracy.md section 11). Open: larger
-   runs, and the default cache-aware router's collapse with few system prompts on real engines.
+   (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
+   prompt is shown on two real engines (docs/accuracy.md section 11). Open: larger runs; augur is 1-11% too fast in those real runs.
 7. [ ] **Drafts and uneven contexts:** agents with speculative decoding were never run for real, and the price of an uneven batch jumps by 15-20%
    from one to two query tokens per request (5% when even). Probe and real runs under way (2026-12-29).
 8. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not

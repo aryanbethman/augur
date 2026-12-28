@@ -1506,7 +1506,31 @@ cache-aware at six load thresholds, the best picked per cell:
   finds the engine holding the prompt already puts most sharers together.
 - **vLLM Router's default does badly with few system prompts.** At 4 prompts on 16 engines, cache-aware as shipped is 1.9 to 9.0 times slower than
   kv-aware, the best baseline in 19 of the 27 cells: all calls with one prompt go to one engine until it has 64 more in flight than the
-  emptiest. A lower threshold repairs most of it, but the best one ranges from 2 to 64 between cells. Not yet shown on real engines.
+  emptiest. A lower threshold repairs most of it, but the best one ranges from 2 to 64 between cells.
+
+**The same on real engines (2026-12-29).** The real vLLM Router 0.1.18.1 before two real `vllm serve` 0.33 engines, one RTX 4060 Ti each, Qwen3-1.7B,
+asynchronous. SWE-bench, 50 sessions, 765 calls, with an 8,192-token system prompt in front: the same one for all, or four. augur's predictions and the rule were
+locked first; two repetitions, fresh servers per run, no failed call. Mean latency in s:
+
+| System prompts, router | Real, both runs | augur | Error |
+| --- | --- | --- | --- |
+| One, default (cache-aware) | 54.7 / 54.2 | 51.7 | -5.5 / -4.6% |
+| One, cache-aware with thresholds 4 and 1.0 | 19.4 / 20.5 | 19.2 | -1.2 / -6.1% |
+| One, kv-aware | 19.8 / 20.6 | 19.0 | -4.3 / -7.7% |
+| One, round-robin | 22.3 / 23.5 | 21.9 | -1.8 / -6.9% |
+| Four, default | 23.6 / 23.6 | 21.3 | -9.7 / -9.9% |
+| Four, kv-aware | 24.0 / 24.4 | 21.7 | -9.9 / -11.3% |
+| Four, round-robin | 29.0 / 29.3 | 26.9 | -7.1 / -8.1% |
+
+- **With one system prompt the default leaves a GPU idle:** all 765 calls went to one engine in both runs, 2.8 and 2.6 times slower than kv-aware (augur:
+  2.7). With four prompts it is as good as kv-aware. This is two engines and one trace; the size of the loss at 16 engines is simulated.
+- **augur is too fast in all 14 runs,** by 6.7% on average for latency and 11.7% for TTFT. Part of it: in steps with a full prefill chunk most of the gain from
+  shared KV is lost on the GPU, and augur still counts it.
+- **kv-aware turns itself off without a warning.** Our first kv-aware runs routed by load alone (21.4 s with one prompt, 28.9 s with four, no better than
+  round-robin there), and we found it only because augur disagreed by 25%. The router needs all of: engines with
+  `--prefix-caching-hash-algo sha256_cbor`, `PYTHONHASHSEED` unset, `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0`, a `topic` and a `replay_endpoint` in
+  `--kv-events-config`, and requests without a body field it does not know (our client sent `request_id`; it now uses the `X-Request-Id` header).
+  The counter `vllm_router_kv_placement_lookups_total` on port 29000 shows whether lookups hit.
 
 **Against Dooly** (commit 2efefd1, profiled on this GPU by its own tools: batches to 128, contexts to 8,192). Prefix caching off and synchronous,
 which is what its command line models. Predictions locked, two real runs per workload. Its command line cannot set the KV cache size (it
