@@ -1557,8 +1557,8 @@ prompt per group of sessions. 99.7% of the steps lie beyond the H100 profile, wh
 | 64, thresholds 4 and 1.0 | 1,246 / 8,934 | 65 | 86.2% | 1.61 million |
 | 64, kv-aware | 441 / 1,389 | 56 | 94.7% | 1.66 million |
 
-kv-aware is best in both cases. The thresholds that repaired the default on two engines have the worst TTFT here: they give up prefix hits. With 64 prompts the default runs a quarter of the steps of the
-others, as if one engine per prompt did the work and the other 192 stood idle.
+kv-aware is best in both cases. The thresholds that repaired the default on two engines have the worst TTFT here: they give up prefix hits. With 64 prompts the default sends all
+48,960 calls to 64 of the 256 engines, one per prompt; 192 stand idle.
 
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
 nothing are priced within 0.4%. Steps with sharing are 5.9% too fast, steps with a chunk of 1,900 tokens or more 3.7%, all steps 4.7%. Measured on the kernel
