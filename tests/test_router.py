@@ -45,22 +45,27 @@ def test_cache_aware_sends_a_shared_prefix_to_the_engine_holding_it():
 
 def test_cache_aware_sends_an_unmatched_prompt_to_the_engine_with_fewest_requests_in_flight():
     r = make_router("cache-aware")
-    assert r.route(call("a", range(100)), FOUR, 0) == 0
-    assert r.route(call("b", range(500, 600)), FOUR, 0) == 1
+    assert {r.route(call(f"c{i}", range(1000 * i, 1000 * i + 100)), FOUR, 0) for i in range(4)} == {0, 1, 2, 3}
+
+
+def test_cache_aware_draws_among_equally_loaded_engines_by_its_seed():
+    def first(seed):
+        return make_router("cache-aware", seed=seed).route(call("a", range(100)), FOUR, 0)
+    assert {first(s) for s in range(40)} == {0, 1, 2, 3} and first(7) == first(7)
 
 
 def test_cache_aware_ignores_a_match_at_or_below_the_threshold():
     r = make_router("cache-aware", cache_threshold=0.5)
-    r.route(call("a", PREFIX), FOUR, 0)
+    first = r.route(call("a", PREFIX), FOUR, 0)
     half = PREFIX[:500] + list(range(500))  # matches exactly 500 / 1000
-    assert r.route(call("b", half), FOUR, 0) == 1
+    assert r.route(call("b", half), FOUR, 0) != first
 
 
 def test_cache_aware_balances_load_once_in_flight_counts_are_imbalanced():
     r = make_router("cache-aware")
-    for i in range(65):  # engine 0 reaches 65 in flight: 65 - 0 > 64 and 65 > 0 * 1.5
-        assert r.route(call(f"c{i}", PREFIX + [i]), FOUR, 0) == 0
-    assert r.route(call("x", PREFIX + [999]), FOUR, 0) == 1
+    where = {r.route(call(f"c{i}", PREFIX + [i]), FOUR, 0) for i in range(65)}  # one engine reaches 65: 65 - 0 > 64, 65 > 0 * 1.5
+    assert len(where) == 1
+    assert r.route(call("x", PREFIX + [999]), FOUR, 0) not in where
 
 
 class SearchesEveryEngine(CacheAware):
@@ -75,7 +80,8 @@ class SearchesEveryEngine(CacheAware):
         rates = [self.trees[e.engine_id].match(key) / n if n else 0.0 for e in engines]
         best = max(rates)
         use_prefix = not imbalanced and best > self.cache_threshold
-        pick = min((i for i in range(len(engines)) if not use_prefix or rates[i] == best), key=lambda i: loads[i])
+        among = [i for i in range(len(engines)) if not use_prefix or rates[i] == best]
+        pick = self._pick_tied([i for i in among if loads[i] == min(loads[j] for j in among)])
         eid = engines[pick].engine_id
         self.trees[eid].insert(key, now_ns)
         return eid
@@ -125,24 +131,26 @@ def test_cache_aware_searches_only_engines_that_can_hold_the_prompt(monkeypatch)
 def test_cache_aware_counts_a_request_until_it_is_released():
     r = make_router("cache-aware")
     calls = [call(f"c{i}", PREFIX + [i]) for i in range(65)]
-    for c in calls:
-        r.route(c, FOUR, 0)
+    where = {r.route(c, FOUR, 0) for c in calls}
     for c in calls:
         r.release(c)
-    assert r.route(call("x", PREFIX + [999]), FOUR, 0) == 0
+    assert {r.route(call("x", PREFIX + [999]), FOUR, 0)} == where
 
 
 def test_cache_aware_evicts_the_oldest_prompts_beyond_the_tree_size_at_the_eviction_interval():
     def route_a_again(at_ns):
-        r = make_router("cache-aware", max_tree_size=8 * 1500)  # 1,500 tokens (8 characters each)
-        a = call("a", PREFIX)
-        assert r.route(a, FOUR, 0) == 0
+        """Whether a goes back to its engine, which has one request in flight against none on the other."""
+        r, two = make_router("cache-aware", max_tree_size=8 * 1500), FOUR[:2]  # 1,500 tokens (8 characters each)
+        other, a = call("other", range(50, 60)), call("a", PREFIX)
+        r.route(other, two, 0)
+        home = r.route(a, two, 0)  # the engine without a request
         r.release(a)
-        assert r.route(call("b", range(1000)), FOUR, 1 * S) == 0  # engine 0 now holds 2,000 tokens
-        return r.route(call("a2", PREFIX + [7]), FOUR, at_ns)
+        assert r.route(call("b", range(1000)), two, 1 * S) == home  # which now holds 2,000 tokens
+        r.release(other, 1 * S)
+        return r.route(call("a2", PREFIX + [7]), two, at_ns) == home
 
-    assert route_a_again(119 * S) == 0  # before the 120 s eviction pass: a is still in engine 0's tree
-    assert route_a_again(121 * S) == 1  # evicted (oldest): no match, so the least-loaded engine
+    assert route_a_again(119 * S)  # before the 120 s eviction pass: a is still in its engine's tree
+    assert not route_a_again(121 * S)  # evicted (oldest): no match, so the least-loaded engine
 
 
 # ---- power-of-two -------------------------------------------------------------

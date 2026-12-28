@@ -3,7 +3,8 @@
 Placement is outside vLLM. ``round-robin`` and ``least-loaded`` are augur's
 simple policies (least-loaded matches LLMServingSim's default router). The
 others port the vLLM Router's policies (github.com/vllm-project/router,
-src/policies, main as of 2026-11-18) with its CLI defaults:
+src/policies, main as of 2026-11-18; cache-aware and kv-aware checked against the source of release 0.1.18.1)
+with its CLI defaults:
 
 * ``random``: uniform over the engines.
 * ``power-of-two``: two distinct engines drawn at random; the one with fewer
@@ -12,7 +13,7 @@ src/policies, main as of 2026-11-18) with its CLI defaults:
   prompts sent to it, keyed on token ids as the router does in its normal
   mode. Unless in-flight counts are imbalanced, the engines with the best
   match go first when that match is above ``cache_threshold``; among the
-  candidates the fewest in flight wins, ties to the lowest engine. Every
+  candidates the fewest in flight wins, ties at random. Every
   ``eviction_interval_s`` each tree drops its least recently used prompts
   until it is within ``max_tree_size``.
 * ``consistent-hash``: a ring with 160 virtual nodes per engine.
@@ -79,6 +80,10 @@ class _Policy:
         self._engine_of: dict[str, int] = {}
         self._releases: list[tuple[int, int, str]] = []  # (at_ns, order, call id)
         self._order = 0
+
+    def _pick_tied(self, tied: Sequence[int]) -> int:
+        """One of the equally good ones at random, as the router does (pick_tied). Called by: CacheAware, KvAware."""
+        return tied[0] if len(tied) == 1 else tied[self.rng.randrange(len(tied))]
 
     def route(self, call, engines: Sequence[EngineView], now_ns: int) -> int:
         self._apply_releases(now_ns)
@@ -166,8 +171,9 @@ class CacheAware(_Policy):
 
     def __init__(self, cache_threshold: float = 0.3, balance_abs_threshold: int = 64,
                  balance_rel_threshold: float = 1.5, eviction_interval_s: float = 120.0,
-                 max_tree_size: int = 1 << 25) -> None:
+                 max_tree_size: int = 1 << 25, seed: int = 0) -> None:
         super().__init__()
+        self.rng = random.Random(seed)
         self.cache_threshold = cache_threshold
         self.balance_abs_threshold = balance_abs_threshold
         self.balance_rel_threshold = balance_rel_threshold
@@ -197,8 +203,12 @@ class CacheAware(_Policy):
         lo, hi = int(loads.min()), int(loads.max())
         imbalanced = hi - lo > self.balance_abs_threshold and hi > lo * self.balance_rel_threshold
         matched = [] if imbalanced else self._best_match(key, engines)
-        # argmin takes the first of equals, so ties go to the lowest position here too
-        pick = min(matched, key=lambda i: (loads[i], i)) if matched else int(loads.argmin())
+        if matched:
+            least = min(loads[i] for i in matched)
+            tied = sorted(i for i in matched if loads[i] == least)
+        else:
+            tied = np.flatnonzero(loads == lo)
+        pick = int(self._pick_tied(tied))
         eid = engines[pick].engine_id
         self.trees[eid].insert(key, now_ns)
         self._note(key, pick)
@@ -516,13 +526,10 @@ class KvAware(_Policy):
     requests. If every cost is zero, or one is, the zero-cost engines go first
     ranked by (active prefill, batch size).
 
-    Assumed, not read from the router (its source was only partly visible):
-    exact ties are broken by lowest engine id, not at random (the router is
-    random among ties); block hashes are vLLM's own (sha256 of the token ids,
+    Exact ties are broken at random, as in the router. Different from it: block hashes are vLLM's own (sha256 of the token ids,
     chained), the hash a vLLM engine publishes, since the router must match
     what the engines announce; the router's FNV prompt fingerprint is only its
-    memo key; no LoRA or cache salt; the credit for CPU blocks is taken only
-    for the run that continues the GPU prefix; with prefill/decode, the policy
+    memo key; no LoRA or cache salt; with prefill/decode, the policy
     places prefills only (decode engines are placed by the least-loaded rule,
     as the router's pick_decode does by load).
     Calls: KvIndex. Fed by: Coordinator._on_step_done (observe, first_token).
@@ -530,8 +537,9 @@ class KvAware(_Policy):
 
     needs = "engines"
 
-    def __init__(self, credits: dict | None = None) -> None:
+    def __init__(self, credits: dict | None = None, seed: int = 0) -> None:
         super().__init__()
+        self.rng = random.Random(seed)
         self.credits = dict(KV_CREDITS if credits is None else credits)
         self.index: dict[int, KvIndex] = defaultdict(KvIndex)
         self.active_prefill: dict[int, int] = defaultdict(int)
@@ -585,16 +593,16 @@ class KvAware(_Policy):
         d = 0
         while d < len(hashes) and d < cap and hashes[d] in gpu:
             d += 1
-        credited = float(d * block_size)
-        # The run continuing past the GPU prefix in a slower tier (the best tier for each block).
-        tier_order = [t for t in sorted(self.credits, key=lambda t: -self.credits[t]) if t != "GPU"]
-        i = d
-        while i < len(hashes) and i < cap:
-            tier = next((t for t in tier_order if hashes[i] in held.tiers.get(t, ())), None)
-            if tier is None:
-                break
-            credited += block_size * self.credits[tier]
-            i += 1
+        best = 0.0  # the slower tier whose own run past the GPU prefix is worth the most; runs are not joined across tiers
+        for tier, credit in self.credits.items():
+            blocks = held.tiers.get(tier)
+            if tier == "GPU" or not blocks:
+                continue
+            i = d
+            while i < len(hashes) and hashes[i] in blocks:
+                i += 1
+            best = max(best, (i - d) * credit)
+        credited = (d + best) * block_size
         return min(credited, float(max(n - 1, 0)))
 
     def choose(self, call, engines, now_ns):
@@ -610,10 +618,12 @@ class KvAware(_Policy):
             scored.append((ptoken * (batch + 1), ptoken, batch, eid, new))
         zero = [s for s in scored if s[0] == 0]
         if zero:
-            best = min(zero, key=lambda s: (s[1], s[2], s[3]))
+            least = min(s[1:3] for s in zero)
+            tied = [s for s in zero if s[1:3] == least]
         else:
-            best = min(scored, key=lambda s: (s[0], s[2], s[3]))
-        eid, new = best[3], best[4]
+            least = min(s[0] for s in scored)
+            tied = [s for s in scored if s[0] == least]
+        _, _, _, eid, new = self._pick_tied(tied)
         self.active_prefill[eid] += new
         self._prefill_of[call.call_id] = (eid, new)
         return eid

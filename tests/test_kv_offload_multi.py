@@ -98,10 +98,20 @@ def test_kv_aware_stops_following_after_blocks_are_removed_or_cleared():
     r = make_router("kv-aware")
     r.observe(1, [stored(PROMPT)])
     r.observe(1, [removed(PROMPT)])
-    assert r.route(call("a", PROMPT), ENGINES, 0) == 0
+    assert not r._credited_tokens(1, ENGINES[1].block_hasher(PROMPT), len(PROMPT), BLOCK)
     r.observe(2, [stored(PROMPT)])
     r.observe(2, [AllBlocksCleared()])
-    assert r.route(call("b", PROMPT), ENGINES, 0) == 1  # engine 0 carries a, so the idle one wins the tie
+    assert not r._credited_tokens(2, ENGINES[2].block_hasher(PROMPT), len(PROMPT), BLOCK)
+    first = r.route(call("a", PROMPT), ENGINES, 0)
+    assert r.route(call("b", PROMPT), ENGINES, 0) != first  # nothing is held anywhere, so an idle engine is cheaper
+
+
+def test_kv_aware_credits_one_slower_tier_not_a_run_joined_across_two():
+    r = KvAware()
+    h = ENGINES[0].block_hasher(PROMPT)
+    r.observe(0, [stored(PROMPT[:10 * BLOCK], "GPU"), stored(PROMPT[:20 * BLOCK], "CPU"), stored(PROMPT, "STORAGE")])
+    r.observe(0, [removed(PROMPT[:20 * BLOCK], keep=0, medium="STORAGE")])  # on storage only from block 20 on
+    assert r._credited_tokens(0, h, len(PROMPT) + 1, BLOCK) == (10 + 10 * 0.8) * BLOCK
 
 
 def test_kv_aware_counts_only_the_run_from_the_first_block():

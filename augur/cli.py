@@ -220,7 +220,7 @@ def _parser() -> argparse.ArgumentParser:
                         "power-of-two, cache-aware (the vLLM Router's default), consistent-hash, rendezvous-hash, "
                         "sticky-least-loaded, kv-aware (routes by the KV blocks each engine holds, from its KV events) (augur/sim/router.py); or "
                         "sharing-aware, augur's own (augur/sim/share_router.py)")
-    p.add_argument("--router-seed", type=int, default=0, help="random, power-of-two: random seed")
+    p.add_argument("--router-seed", type=int, default=0, help="random, power-of-two; cache-aware, kv-aware: equally good engines are drawn at random")
     p.add_argument("--router-cache-threshold", type=float, default=0.3,
                    help="cache-aware: share of the prompt an engine must already hold to be preferred "
                         "(vLLM Router --cache-threshold)")
