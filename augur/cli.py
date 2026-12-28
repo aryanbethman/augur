@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import functools
 import json
@@ -213,11 +214,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--pd-link-latency-ns", type=int, default=20_000)
     p.add_argument("--pd-contention", choices=["none", "decode"], default="none",
                    help="decode: concurrent KV pulls into a decode engine share its link bandwidth")
-    p.add_argument("--router", default="least-loaded", choices=list(ROUTERS),
+    p.add_argument("--router", default="least-loaded", choices=[*ROUTERS, "sharing-aware"],
                    help="engine for each call (and, with PD, the decode engine): least-loaded (fewest requests in "
                         "the engine, as LLMServingSim) and round-robin, or a vLLM Router policy: random, "
                         "power-of-two, cache-aware (the vLLM Router's default), consistent-hash, rendezvous-hash, "
-                        "sticky-least-loaded, kv-aware (routes by the KV blocks each engine holds, from its KV events) (augur/sim/router.py)")
+                        "sticky-least-loaded, kv-aware (routes by the KV blocks each engine holds, from its KV events) (augur/sim/router.py); or "
+                        "sharing-aware, augur's own (augur/sim/share_router.py)")
     p.add_argument("--router-seed", type=int, default=0, help="random, power-of-two: random seed")
     p.add_argument("--router-cache-threshold", type=float, default=0.3,
                    help="cache-aware: share of the prompt an engine must already hold to be preferred "
@@ -230,6 +232,9 @@ def _parser() -> argparse.ArgumentParser:
                    help="cache-aware: how often each engine's prefix tree is cut back to --router-max-tree-size")
     p.add_argument("--router-max-tree-size", type=int, default=1 << 25,
                    help="cache-aware: characters each engine's prefix tree keeps (the router counts 8 per token)")
+    p.add_argument("--router-decode-term", choices=["shared", "unshared", "off"], default="shared",
+                   help="sharing-aware: count KV that several calls read once in a step's time, or for each of them "
+                        "(unshared: plain load balancing), or leave the step's time out")
     p.add_argument("--router-session-expiry-s", type=float, default=7200.0,
                    help="sticky-least-loaded: a session idle this long gets an engine afresh "
                         "(VLLM_ROUTER_SLL_SESSION_EXPIRATION_IN_S)")
@@ -897,6 +902,12 @@ def main(argv: list[str] | None = None) -> int:
             if used:
                 print(f"augur: --structured-outputs does not support {flag} yet", file=sys.stderr)
                 return 2
+    if a.router == "sharing-aware":
+        for flag, used in (("prefill/decode engines", bool(a.prefill_engines)), ("--engine-group", bool(a.engine_group)),
+                           ("--dp", a.dp > 1)):
+            if used:
+                print(f"augur: --router sharing-aware does not support {flag} yet", file=sys.stderr)
+                return 2
     if a.lmcache_gib is not None:
         for flag, used in (("--kv-offload-gib", bool(a.kv_offload_gib)), ("--dp", a.dp > 1),
                            ("prefill/decode engines", bool(a.prefill_engines)), ("--contention on", a.contention == "on"),
@@ -1027,6 +1038,13 @@ def main(argv: list[str] | None = None) -> int:
                           balance_rel_threshold=a.router_balance_rel_threshold,
                           eviction_interval_s=a.router_eviction_interval_s, max_tree_size=a.router_max_tree_size,
                           session_expiry_s=a.router_session_expiry_s, session_ids=a.router_session_ids)
+    if a.router == "sharing-aware":
+        from augur.sim.share_router import fit_step
+        cache, sched = engines[0].vllm_config.cache_config, engines[0].vllm_config.scheduler_config
+        kv_tokens = cache.num_gpu_blocks * cache.block_size
+        # a copy: these are no steps of the run
+        line = fit_step(copy.deepcopy(setups[0].cost), kv_tokens, sched.max_num_seqs, sched.max_num_batched_tokens)
+        router_options.update(step_line=line, kv_tokens=kv_tokens, decode=a.router_decode_term)
     entry_router = make_router(a.router, **router_options)
     decode_router = make_router("least-loaded" if a.router == "kv-aware" else a.router, **router_options)
     if replay_costs and a.num_engines > 1:

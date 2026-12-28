@@ -21,6 +21,8 @@ src/policies, main as of 2026-11-18) with its CLI defaults:
 * ``sticky-least-loaded``: a session keeps the engine it was first given
   (the one with the fewest sessions then) until it is idle past its expiry.
 
+``sharing-aware`` is augur's own and no vLLM Router policy (augur/sim/share_router.py).
+
 The hash policies key a call on its session id (the router reads the
 ``x-session-id`` header) or, without one, on its prompt. "In flight" is the
 router's own count: from routing until the response stream ends
@@ -633,6 +635,9 @@ ROUTERS = {
 def make_router(name: str, **options) -> Router:
     """The named policy with the options it takes; the rest are ignored, so
     the CLI can pass every router option to any policy. Called by: cli.main."""
-    cls = ROUTERS[name]
+    if name == "sharing-aware":
+        from augur.sim.share_router import SharingAware as cls  # it builds on this module
+    else:
+        cls = ROUTERS[name]
     accepted = inspect.signature(cls.__init__).parameters
     return cls(**{k: v for k, v in options.items() if k in accepted})

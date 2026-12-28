@@ -78,6 +78,7 @@ CASES = {
     "dp2 sync flat": ("flat", DP + ["--router", "round-robin", "--no-async-scheduling"]),
     "dp2 async least-loaded sessions": ("sessions", DP + ["--router", "least-loaded", "--async-scheduling"]),
     "kv-aware async flat": ("flat", FIXED + ["--router", "kv-aware", "--async-scheduling"]),
+    "sharing-aware async sessions": ("sessions", TABLES + ["--router", "sharing-aware", "--async-scheduling"]),
     "round-robin filler prompts": ("lengths", FIXED + ["--router", "round-robin", "--filler-vocab", "150000"]),
     "cache-aware filler prompts": ("lengths", FIXED + ["--router", "cache-aware", "--filler-vocab", "150000"]),
     "kv offload sync sessions": ("sessions", FIXED + ["--router", "cache-aware", "--no-async-scheduling",

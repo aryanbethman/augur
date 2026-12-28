@@ -70,7 +70,7 @@ Multi-GPU engines (`--tp`; link and memory settings from `--tp-link-bw`,
 round-robin, or the vLLM Router's random, power-of-two, cache-aware,
 consistent-hash, rendezvous-hash, sticky-least-loaded and kv-aware policies; kv-aware
 routes by the KV blocks each engine announces in vLLM's own KV events, GPU and CPU
-tier), prefill/decode
+tier; or augur's own experimental sharing-aware), prefill/decode
 (`--prefill-engines/--decode-engines`), DP+EP MoE (`--dp`,
 `--enable-expert-parallel`), async scheduling (default, as in vLLM 0.33), speculative decoding
 (`--speculative-method ngram|eagle|eagle3|mtp --num-speculative-tokens k
