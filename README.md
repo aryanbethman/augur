@@ -181,7 +181,7 @@ scripts/               real-run, profiling and test-data scripts
   baselines/           against BLIS, Frontier and Vidur: same step times, setting sweeps, speed (docs/accuracy.md 5, 7)
 examples/              research uses: a custom scheduler, KV offload eviction policies as vLLM plugins
 docs/accuracy.md       current accuracy against real vLLM and other simulators
-augur-todo.md          open work, in priority order
+augur-todo.md          every feature and how it was checked, then open work in priority order
 ```
 
 ## Setup
