@@ -1623,6 +1623,9 @@ against 843 at 64, 68 against 4,272 at 256 (17x, 37x, 63x; in CPU time 4x, 6x, 8
 | Prefix hits | 88.1% | 0.2% |
 | TTFT / TPOT, mean ms | 400 / 50 | 2,098 / 108 |
 
+**32,768 GPUs (2026-12-29):** 8,192 engines, 102,400 sessions, 1,566,720 calls, cache-aware: 65 min, 57.2 million engine steps, about 82 GB on the same 125 GB host (another simulation ran beside its first
+minutes). TTFT / TPOT 398 / 50 ms, prefix hits 88.1%, as at 16,384. 65,536 GPUs do not fit: stopped at about 114 GB after 18 minutes.
+
 At 1,024 GPUs the same runs give 394 / 50 and 2,059 / 107 ms in under 3 minutes. Two limits: 96-97% of the steps lie beyond the H100 profile and are
 extrapolated, and copies of a session share no tokens, so nothing here can show sharing between sessions. For that, `--group-prefix-tokens N` and
 `--prefix-groups G` now put a shared system prompt before every prompt, one per group of sessions.
