@@ -62,8 +62,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    prompt is shown on two real engines (docs/accuracy.md section 11). Open: larger runs; augur is 1-11% too fast in those real runs.
 7. [ ] **The saving from shared KV is too large beside prefill chunks and for unequal contexts:** agents with long contexts come out 3-6% too fast. Both effects are
    measured, two corrections failed on recorded runs (docs/accuracy.md section 11, branch `shared-kv-corrections`). A third test on eight new real workloads failed too.
-   It cancels against item 8's 3-5%: find that one's cause on a real server first, then correct both together and test them on new runs.
-8. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more; which requests share with which is not
+   It cancels against item 8's 3-5%. Both corrected together: latency error 3.1 to 2.2% on eight more new workloads, but one got worse by 1.44 points where the rule allows 1, so not adopted.
+8. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more, because the curve was measured on equal contexts (fitted anew on the branch, see item 7); which requests share with which is not
    priced (in batches of 3 to 7 it matters who runs side by side); prefill chunks that read a shared prefix are not discounted.
    The finer grid and the decode measurements (`augur.profile`, stages layers and decode) exist for Qwen3-1.7B on the RTX 4060 Ti only.
 9. [ ] **LMCache replay:** the step log lacks the lookups' answers and the loads' ends.

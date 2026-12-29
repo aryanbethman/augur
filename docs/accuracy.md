@@ -1608,8 +1608,31 @@ for real (two rounds, two GPUs). Error of the mean, price as shipped -> correcte
 The rule allowed no workload to get worse by more than 1 point; two did. On the older recordings the mean latency error rose from 2.16 to 2.38%. Neither change is adopted.
 
 What the steps of these runs show: two errors cancel. Chunk steps beside many decodes that share KV are up to 12% too fast (`tenants, async`, 97 to 128 decodes), and steps of 33 to 64 such decodes alone are 4-5% too slow in the two tenant runs. A run
-comes out right when it holds enough of both, and correcting one alone moves it off. The kernel does not show the second error (within about 4%, both ways, for equal contexts), so its cause is open. `tenants, async` overloads
+comes out right when it holds enough of both, and correcting one alone moves it off. The cause of the second error is in the next paragraph. `tenants, async` overloads
 the GPU, so its queue multiplies the step error.
+
+**The cause of the second error, and a fourth test, failed by one workload (2026-12-29, blind set 11).** The sharing curve was measured on batches of equal contexts. Timed on the kernel in pairs that differ in one thing (1,192 batches),
+unequal contexts make a sharing batch of 48 requests 1-7% faster than an equal one, and one of 16 2-6% slower; block placement, which request holds which prompt and the number of caches change 1% or less. At 48-64 requests
+the price is 2-4% too slow for equal contexts and 5-9% for unequal ones where part of the KV is shared, about 1% with nothing shared. A curve for more than 16 decodes without prefill, by batch size and spread of the contexts, was fitted to kernel timings only (the original ones
+and 706 new batches). It takes recorded steps of 33 to 64 decodes in asynchronous runs from +1.7 to -0.3% (multi-turn) and from +3.5 to +1.0% (tenants).
+
+With the correction beside a chunk it was tested under the same rule, written first. Old recordings (153 runs): mean latency error 2.15 -> 2.10%, passed. Eight new workloads, predictions locked, 16 real runs, no failed request.
+Error of the mean, price as shipped -> corrected, %:
+
+| Workload | TTFT | TPOT | Latency |
+| --- | --- | --- | --- |
+| agents, sync | -2.9 -> -0.6 | -1.6 -> -0.3 | -2.2 -> -0.7 |
+| multi-turn, sync | +2.4 -> -0.3 | +1.5 -> +0.8 | +1.6 -> +0.9 |
+| tenants, sync | +0.3 -> +4.8 | +1.1 -> +2.5 | +1.2 -> +2.6 |
+| long agents, sync | -4.5 -> -4.4 | -3.7 -> -2.6 | -4.1 -> -3.3 |
+| agents, async | -7.5 -> -8.9 | -2.2 -> -2.7 | -3.2 -> -3.8 |
+| multi-turn, async | +4.1 -> +4.2 | -1.1 -> -1.0 | -1.0 -> -1.0 |
+| tenants, async | -9.1 -> -1.8 | -8.0 -> -2.8 | -7.4 -> -2.6 |
+| long agents, async | -4.1 -> -3.6 | -3.3 -> -2.7 | -3.8 -> -2.4 |
+| mean absolute error | 4.4 -> 3.6 | 2.8 -> 2.0 | 3.1 -> 2.2 |
+
+`tenants, sync` gets worse by 1.44 points, in both repetitions, where the rule allows 1. So this is not adopted either and the price is unchanged. For information only, since its runs had been seen: on blind set 10 the same version gives 3.7 -> 2.3%
+in latency and no workload more than 1 point worse. Its worst old recordings have small or large chunk budgets: 256 tokens +9.2 -> +15.0%, 4,096 tokens -7.1 -> -9.5%.
 
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
