@@ -75,7 +75,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
 - Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
 
-Order of work from 2026-12-29: 5, 4, 9, then 1.
+Order of work from 2026-12-29: 4 and 5 (real runs in progress), 9, then 1.
 
 ## 1. Scale, speed and utility (no new hardware)
 
@@ -116,9 +116,11 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 
 3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
    slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
-4. [ ] **OpenHands sessions come out 4-5% too fast** (docs/accuracy.md section 10). In batches of 3 to 7 requests with a common prompt it matters
-   which of them the attention kernel runs side by side; the price only knows how much is shared in all.
-5. [ ] **The front end:** about 4 ms too slow at light load since the host runs at full CPU speed; a disconnect takes 0.3 ms, not 3.4.
+4. [~] **A decode step with one request is 4-6% too fast at 4,000 to 8,000 tokens of context** (found 2026-12-29 while looking into OpenHands, whose own 4-5% are item 7's: steps with nothing shared
+   are 0.1% off). The profiler times its attention call on one cache again and again; below about 8,000 tokens the KV fits the RTX 4060 Ti's 32 MB L2, on a server the other layers push it out.
+   Measured anew with 28 caches in turn; new real runs decide. Then fix `augur.profile`, or every new profile (H100) gets the same error.
+5. [~] **The front end:** 3.4 ms + 3.0 us a token holds for text prompts only. With token ids, which the trace client sends, it is 1.5 ms + 0.23 us (6 ms at 20,000 tokens, where augur adds 63); text today 2.8 ms + 1.8 us.
+   Tested together with item 4. Open besides: a disconnect takes 0.3 ms, not 3.4; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
    prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024 and 4,096 simulated GPUs kv-aware
