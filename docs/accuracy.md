@@ -1681,6 +1681,10 @@ from 796 to 891 ms and its latency from 8.62 to 8.77 s, against 746 ms and 8.29 
 mean error may rise; with the corrected price TTFT goes from 3.86 to 3.78% and TPOT from 1.24 to 1.12%, but latency from 1.554 to 1.562%. So the profile is unchanged. These runs are mostly busy and hold few steps with one request; new runs at light load would tell more.
 `scripts/check_real_runs.py` had skipped eight of the 13 (the repaired copies of runs whose originals the filter leaves out); fixed, and all eight replay step for step (39,452 steps).
 
+**Runs with KV offload are 3% off, mostly too fast (8 recorded runs; TTFT 4.7%).** What it is not: a cost of offload in every step (the same made-up batches on a real server with a 16 GiB CPU tier and without: 0.01 ms apart, two runs each), or a different mix of steps.
+What it is, in part: decode steps within three steps of a finished load take 0.6 to 4.3 ms longer, as the copy takes memory bandwidth; steps far from any transfer do not (median +0.01 and -0.12 ms). `--contention on` models this, but switched on it makes the eight runs worse
+(latency 3.00 -> 3.28%, TTFT 4.7 -> 5.2%: SWE-bench up to 1.3 points better, both AgentX runs about 4.5 points slower), so it stays off by default.
+
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
 it (9% off for a single batch).
