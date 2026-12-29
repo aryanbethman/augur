@@ -1677,6 +1677,10 @@ Both were tested together under a rule written first. Old recordings (153): TTFT
 Adopted. Left open: `one or two agents, sync`. Its agents nearly fill the KV cache, and a few calls differ by seconds because another prompt was evicted (the median call is 1.7 ms off). With every session's arrival moved by up to 50 ms, eight times, augur's TTFT ranges
 from 796 to 891 ms and its latency from 8.62 to 8.77 s, against 746 ms and 8.29 s in both real runs: part of the gap is chance, 4% of latency is not. Recorded runs with KV offload lose up to 3 points in latency (-2.4 -> -4.3 and +1.0 -> -2.8%), so the late front end hid something there.
 
+**Qwen3-4B has the same error and keeps it for now.** Single made-up requests: the shipped price is 2.6 / 4.0 / 3.7% too low at 4,100 / 8,200 / 20,000 tokens, and the API server takes the same time as with the 1.7B. The rule for the 13 recorded runs was that neither
+mean error may rise; with the corrected price TTFT goes from 3.86 to 3.78% and TPOT from 1.24 to 1.12%, but latency from 1.554 to 1.562%. So the profile is unchanged. These runs are mostly busy and hold few steps with one request; new runs at light load would tell more.
+`scripts/check_real_runs.py` had skipped eight of the 13 (the repaired copies of runs whose originals the filter leaves out); fixed, and all eight replay step for step (39,452 steps).
+
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
 it (9% off for a single batch).

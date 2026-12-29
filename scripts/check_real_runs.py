@@ -192,7 +192,7 @@ def main() -> int:
         run, size = os.path.dirname(os.path.abspath(log)), (os.path.basename(log), os.path.getsize(log))
         if re.search(a.only, run) and run not in runs and size not in seen and glob.glob(f"{glob.escape(run)}/server*.log"):  # a copy of a run in another checkout counts once
             runs.append(run)
-        seen.add(size)
+            seen.add(size)
     print(f"{len(runs)} real runs, {len(traces)} traces", flush=True)
     exact = steps = 0
     with ThreadPoolExecutor(a.jobs) as pool, open(f"{out}/results.jsonl", "w") as f:

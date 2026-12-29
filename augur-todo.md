@@ -76,7 +76,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
 - Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
 
-Order of work from 2026-12-29: 4 (Qwen3-4B), 5 (offload first), 9, then 1.
+Order of work from 2026-12-29: 5 (offload first), 9, then 1.
 
 ## 1. Scale, speed and utility (no new hardware)
 
@@ -118,7 +118,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
    slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
 4. [~] **The other profiles' price of one request:** the profiler timed it on cached data (4-6% too fast at 4,000 to 8,000 tokens). Corrected for Qwen3-1.7B on the RTX 4060 Ti and in `augur.profile` (2026-12-29; TTFT error of
-   eight new workloads 11.7 to 3.8% together with the API server's times). Qwen3-4B: attention measured anew, whole steps to follow. H100 and RTX PRO 6000 need their GPUs.
+   eight new workloads 11.7 to 3.8% together with the API server's times). Qwen3-4B: measured (2.6-4.0% too fast), but by its rule not adopted: latency over the 13 recorded runs 1.554 to 1.562%.
+   New runs at light load would decide it. H100 and RTX PRO 6000 need their GPUs.
 5. [ ] **Small errors found on the way:** runs with KV offload came out up to 3 points worse once the API server's time was right, so it hid something there; two agents at a time in synchronous mode are 4% too slow;
    a disconnect takes 0.3 ms, not 1.5; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
