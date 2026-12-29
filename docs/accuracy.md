@@ -1572,8 +1572,30 @@ alone, with made-up batches:
 
 Corrections for both, fitted to the kernel only, bring the steps of the router runs from 4.7 to 0.7% too fast. They were tested on 159 recorded real runs under a rule fixed first (the mean
 latency error falls and no run gets worse by more than 1 point) and failed twice. The better form of the first one alone improves agents with long contexts (OpenHands -5.3 to -2.9%) but makes
-14 of the 70 runs it changes worse, up to 5.8 points, and the mean error goes from 2.47 to 2.59%. A likely reason: with little KV before the chunk the price is 4-7% too high with nothing shared, which hides the
-missing loss in runs of short requests. The price is unchanged; code and measurements are on the branch `shared-kv-corrections`.
+14 of the 70 runs it changes worse, up to 5.8 points, and the mean error goes from 2.47 to 2.59%. The price is unchanged; code and measurements are on the branch `shared-kv-corrections`.
+
+**A third test, also failed (2026-12-29, blind set 10).** The first guess, that the price is 4-7% too high with little KV before the chunk, was wrong: that is the gap to the bare kernel, which misses 20-50 us a call that a
+server pays. 4,731 real steps with one chunk beside decodes and nothing shared, from 16 recorded runs, are priced 0.0% off in total. The CPU time of a synchronous step was then measured directly (the same made-up batches
+synchronous and asynchronous, twice each): 0.785 ms + 0.0104 ms a request, where augur adds 1.3 ms to every step. The correction beside a chunk and this line together were predicted for eight new workloads, locked, then run
+for real (two rounds, two GPUs). Error of the mean, price as shipped -> corrected, %:
+
+| Workload | TTFT | TPOT | Latency |
+| --- | --- | --- | --- |
+| agents, sync | -5.1 -> -5.4 | -0.5 -> -1.3 | -2.2 -> -2.6 |
+| multi-turn, sync | +0.1 -> -0.8 | +0.3 -> 0.0 | +0.3 -> 0.0 |
+| tenants, sync | +2.6 -> +8.8 | +4.1 -> +9.5 | +4.0 -> +9.2 |
+| long agents, sync | -8.7 -> -8.2 | -4.3 -> -1.7 | -5.2 -> -4.0 |
+| agents, async | -5.0 -> -1.5 | -1.2 -> -0.2 | -2.2 -> -0.2 |
+| multi-turn, async | +3.3 -> +5.8 | +1.5 -> +3.0 | +1.6 -> +3.0 |
+| tenants, async | -34.8 -> -19.6 | -11.5 -> -4.2 | -10.6 -> -3.6 |
+| long agents, async | -3.0 -> -3.0 | -3.3 -> -1.4 | -3.7 -> -2.7 |
+| mean absolute error | 7.8 -> 6.6 | 3.3 -> 2.7 | 3.7 -> 3.2 |
+
+The rule allowed no workload to get worse by more than 1 point; two did. On the older recordings the mean latency error rose from 2.16 to 2.38%. Neither change is adopted.
+
+What the steps of these runs show: two errors cancel. Chunk steps beside many decodes that share KV are up to 12% too fast (`tenants, async`, 97 to 128 decodes), and steps of 33 to 64 such decodes alone are 4-5% too slow in the two tenant runs. A run
+comes out right when it holds enough of both, and correcting one alone moves it off. The kernel does not show the second error (within about 4%, both ways, for equal contexts), so its cause is open. `tenants, async` overloads
+the GPU, so its queue multiplies the step error.
 
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
