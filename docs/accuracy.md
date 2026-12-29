@@ -1684,7 +1684,8 @@ from 796 to 891 ms and its latency from 8.62 to 8.77 s, against 746 ms and 8.29 
 **Qwen3-4B has the same error and keeps it for now.** Single made-up requests: the shipped price is 2.6 / 4.0 / 3.7% too low at 4,100 / 8,200 / 20,000 tokens, and the API server takes the same time as with the 1.7B. The rule for the 13 recorded runs was that neither
 mean error may rise; with the corrected price TTFT goes from 3.86 to 3.78% and TPOT from 1.24 to 1.12%, but latency from 1.554 to 1.562%. So the profile is unchanged. These runs are mostly busy and hold few steps with one request, so eight new workloads at light load decided (blind set 14, same rule as for
 the 1.7B, predictions locked, 16 real runs, none failed): mean absolute error in latency 2.43 -> 2.60%, TTFT 7.6 -> 7.2%, TPOT 3.4 -> 3.6%, and synchronous agents 1 point worse. The profile keeps its price for good. Both predictions had a KV cache of 33,152 tokens, as an earlier
-server that evening; 15 of the 16 real servers had 36,608, which may explain part of the errors both share (TTFT of two agents at a time, async: +34%).
+server that evening; 15 of the 16 real servers had 36,608. Predicted again afterwards with that size, for information: latency 1.23% with the shipped price and 1.54% with the other, TTFT 2.8 and 2.7%, so the
+answer is the same and most of the errors above were the cache size (two agents at a time, async: TTFT +34% became -1.6%).
 `scripts/check_real_runs.py` had skipped eight of the 13 (the repaired copies of runs whose originals the filter leaves out); fixed, and all eight replay step for step (39,452 steps).
 
 **Runs with KV offload are 3% off, mostly too fast (8 recorded runs; TTFT 4.7%).** What it is not: a cost of offload in every step (the same made-up batches on a real server with a 16 GiB CPU tier and without: 0.01 ms apart, two runs each), or a different mix of steps.
