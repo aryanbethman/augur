@@ -137,3 +137,11 @@ def test_calls_given_up_leave_no_lock(monkeypatch, tmp_path, sessions):
 def test_what_it_cannot_do_is_refused(capsys, sessions, flags, why):
     assert cli.main([*BASE, "--workload", sessions, "--lmcache-gib", "1", *flags]) == 2
     assert why in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("policy", ["LRU", "ARC"])
+def test_the_eviction_policy_is_lmcaches_own(monkeypatch, tmp_path, sessions, policy):
+    engines, s, rows = simulate(monkeypatch, tmp_path, "--workload", sessions, "--lmcache-gib", str(40 * GIB_PER_CHUNK), "--lmcache-eviction", policy)
+    assert policy in type(engines[0].lmcache_server.evictor._eviction_policy).__name__.upper()
+    assert s["lmcache"]["eviction_passes"] > 0 and len(rows) == 60
+    settled(engines)

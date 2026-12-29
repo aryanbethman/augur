@@ -6,8 +6,7 @@ virtual clock. Focus now: scale, speed and research value, then a simulator othe
 Part A lists every feature that works today, part B what is open, in priority order. Status: [x] done, [~] in progress, [ ] open.
 How each finished feature was checked, strongest first:
 - **real:** compared with real vLLM on GPUs (decisions replayed step for step, or times, or both; docs/accuracy.md);
-- **tests:** covered by the test suite or by replays of augur's own logs, nothing real to compare with yet;
-- **run:** tried by hand, no automated test.
+- **tests:** covered by the test suite or by replays of augur's own logs, nothing real to compare with yet.
 
 Rule for every change: output stays byte-identical unless the change is meant to move it, the six real-GPU replays
 stay exact, and the full test suite passes.
@@ -22,7 +21,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 
 **The engine: vLLM's own code on a virtual clock**
 - [x] vLLM's scheduler, KV-cache manager and block pool, unmodified, with no GPU and no weights (real: 207 recorded runs, 1.06 million steps, identical decisions)
-- [x] Prefix caching, chunked prefill, preemption (real); running without chunked prefill (run)
+- [x] Prefix caching, chunked prefill, preemption (real); running without chunked prefill (tests)
 - [x] Synchronous and asynchronous scheduling (real)
 - [x] Priority scheduling; your own scheduler class through `--scheduler-cls`, the same file a real server loads (real)
 - [x] Speculative decoding with ngram drafts, token-faithful when the outputs are known (real)
@@ -74,10 +73,9 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 **Needed before others use it or the paper goes out**
 - [ ] A LICENSE: there is none in the repository, so nobody may legally reuse it. The owners choose.
 - [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
-- [ ] Automated tests for options only tried by hand on 2026-12-29: `--enforce-eager`, `--no-chunked-prefill`, `--no-prefix-caching`, `--tp-link-bw`, `--tp-link-latency-ns`,
-      `--replay-arrivals`, `--router-decode-term`, `--lmcache-eviction`. `--roofline-params` has neither.
-- [ ] H100 profile for long contexts (item 12). Every large-scale result leans on it: 96-99.9% of those steps are extrapolated today.
-- [ ] The shared-prompt price (items 7 and 8): the fifth and last test of its correction is running (2026-12-29).
+- Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
+
+Order of work from 2026-12-29: 5, 4, 9, then 1.
 
 ## 1. Scale, speed and utility (no new hardware)
 
@@ -125,13 +123,10 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
    prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024 and 4,096 simulated GPUs kv-aware
    beats the default in every case; 16,384 is running. Open: augur is 1-11% too fast in the real runs.
-7. [ ] **The saving from shared KV is too large beside prefill chunks and for unequal contexts:** agents with long contexts come out 3-6% too fast. Both effects are
-   measured, two corrections failed on recorded runs (docs/accuracy.md section 11, branch `shared-kv-corrections`). A third test on eight new real workloads failed too.
-   It cancels against item 8's 3-5%. Both corrected together: latency error 3.1 to 2.2% on eight more new workloads, but one got worse by 1.44 points where the rule allows 1, so not adopted.
-8. [ ] **Shared KV:** decodes sharing much of their KV are 3-5% too slow at 48 requests or more, because the curve was measured on equal contexts (fitted anew on the branch, see item 7); which requests share with which is not
-   priced (in batches of 3 to 7 it matters who runs side by side); prefill chunks that read a shared prefix are not discounted.
-   The sharing and decode measurements (`augur.profile`, stages shared and decode) exist for both RTX 4060 Ti profiles, whole decode steps
-   (`augur.profile_step`) for Qwen3-1.7B only, and none of them for the H100 and RTX PRO 6000.
+7. **The shared-prompt price: closed as a known limit (2026-12-29).** The saving is too large beside prefill chunks and too small for large batches of unequal context; the two mostly cancel. Both causes are measured,
+   five corrections failed on real runs under rules fixed first, and the price stays (docs/accuracy.md section 11; branch `shared-kv-corrections`). The shipped price is 2.9% off in latency over 26 blind workloads.
+8. [ ] **Sharing and decode measurements for the other profiles:** `augur.profile`'s stages shared and decode exist for both RTX 4060 Ti profiles, whole decode steps (`augur.profile_step`)
+   for Qwen3-1.7B only, and none of them for the H100 and RTX PRO 6000 (see item 3).
 9. [ ] **LMCache replay:** the step log lacks the lookups' answers and the loads' ends.
 
 ## 3. Standalone and reusable

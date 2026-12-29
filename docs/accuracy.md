@@ -1634,6 +1634,26 @@ Error of the mean, price as shipped -> corrected, %:
 `tenants, sync` gets worse by 1.44 points, in both repetitions, where the rule allows 1. So this is not adopted either and the price is unchanged. For information only, since its runs had been seen: on blind set 10 the same version gives 3.7 -> 2.3%
 in latency and no workload more than 1 point worse. Its worst old recordings have small or large chunk budgets: 256 tokens +9.2 -> +15.0%, 4,096 tokens -7.1 -> -9.5%.
 
+**A fifth and last test, failed (2026-12-29, blind set 12).** The same version, nothing fitted again, under the same rule, on ten more workloads with a new kind, single questions about twelve shared documents. 20 real runs, no failed request. Replacing the flat 1.3 ms
+of CPU time by the line measured above was tried first on runs already seen; it made them worse (old recordings 2.10 -> 2.20%, eight synchronous workloads 2.00 -> 2.12%) and was left out. Error of the mean, price as shipped -> corrected, %:
+
+| Workload | TTFT | TPOT | Latency |
+| --- | --- | --- | --- |
+| agents, sync | -3.4 -> -1.5 | -1.4 -> +1.0 | -1.7 -> +0.3 |
+| multi-turn, sync | +4.6 -> +5.8 | -0.3 -> -0.3 | -0.2 -> -0.2 |
+| tenants, sync | -0.6 -> +6.0 | +0.5 -> +2.8 | +0.6 -> +2.8 |
+| documents, sync | +3.9 -> +7.3 | +2.7 -> +2.4 | +2.6 -> +2.4 |
+| long agents, sync | -2.7 -> -1.9 | -3.9 -> -3.0 | -3.1 -> -2.2 |
+| agents, async | -4.9 -> -2.1 | -1.4 -> 0.0 | -2.5 -> -0.8 |
+| multi-turn, async | -0.2 -> -2.7 | +1.3 -> +0.8 | +1.3 -> +0.7 |
+| tenants, async | +0.6 -> +7.1 | +0.3 -> +3.2 | +0.5 -> +3.3 |
+| documents, async | +3.8 -> +6.3 | +2.1 -> +1.7 | +2.2 -> +1.9 |
+| long agents, async | -10.2 -> -10.8 | -6.8 -> -5.2 | -7.2 -> -6.5 |
+| mean absolute error | 3.5 -> 5.2 | 2.1 -> 2.0 | 2.2 -> 2.1 |
+
+Both tenant workloads get worse by more than 2 points and TTFT gets worse on average, so the gain of the fourth test did not repeat: the correction helps agents and overloaded tenants and hurts tenants at a moderate load. The price stays as shipped and the
+corrections stay on the branch `shared-kv-corrections`. Over the 26 workloads of sets 10 to 12, all predicted before they ran, the shipped price is 2.9% off in mean latency; the worst is an overloaded GPU with shared prompts (-10.6% latency, -34.8% TTFT).
+
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
 it (9% off for a single batch).

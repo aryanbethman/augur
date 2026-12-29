@@ -35,7 +35,9 @@ def test_dropped_connections_are_recorded_and_the_results_still_written(tmp_path
     assert asyncio.run(with_server_that_hangs_up(run)) == 1
     with open(out) as f:
         assert list(csv.DictReader(f)) == []
-    assert json.loads(capsys.readouterr().out)["failed"] == 2
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["failed"] == 2
+    assert summary["clock_start_ns"] > 0
 
 
 def test_a_timeout_fails_only_its_call(tmp_path):

@@ -186,6 +186,7 @@ def main(argv=None) -> int:
     rec.write_csv(a.output)
     summary = rec.summary()
     summary["failed"] = len(client.failed)
+    summary["clock_start_ns"] = client._t0  # the CSV's time zero on the step log's clock
     print(json.dumps(summary, indent=2, default=float))
     for cid, why in client.failed[:5]:
         print("failed:", cid, why, file=sys.stderr)
