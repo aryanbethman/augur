@@ -128,6 +128,11 @@ class ReplayCost:
     # the logged one. Index (in durations) of a step -> the calls whose pull, and whose sending, its output reported.
     kv_reports: dict[int, tuple[list, list]] = field(default_factory=dict)
     steps_done: int = 0
+    # LMCache: call id -> its lookups in order, (time of the schedule that first saw the answer, tokens found), and the
+    # instants for its loads to end at and its blocks to be let go at (_reported_at). None: the log has no lookups.
+    lookups: dict[str, list] | None = None
+    loads_end_ns: dict[str, list] = field(default_factory=dict)
+    let_go_ns: dict[str, int] = field(default_factory=dict)
 
     def next_round_ns(self) -> int:
         if self.round_k >= len(self.rounds):
@@ -183,6 +188,17 @@ class ReplayCost:
         if pd and POLLS_AT_STEP_END:
             pd["kv_reports"] = {i: ([call_id(r) for r in u.get("recv", ())], [call_id(r) for r in u.get("sent", ())])
                                 for i, (_, u) in enumerate(st) if "recv" in u or "sent" in u}
+        if any("look" in e for e in ev):
+            pd = {"lookups": {}, "loads_end_ns": {}, "let_go_ns": {}}
+            for e in ev:
+                for r, tokens in e.get("look", ()):
+                    pd["lookups"].setdefault(call_id(r), []).append((e["t"] - t0, tokens))
+                if e["ev"] == "upd":
+                    at = _reported_at(e, sched_t, ran, is_async(ev)) - t0 if "recv" in e or "sent" in e else None
+                    for r in e.get("recv", ()):
+                        pd["loads_end_ns"].setdefault(call_id(r), []).append(at)
+                    for r in e.get("sent", ()):
+                        pd["let_go_ns"][call_id(r)] = at
         rec = [e for e in ev if e["ev"] == "round"]
         rounds, round_dummy = [e["dur"] for e in rec], [e["dummy"] for e in rec]
         round_start, round_sched, round_upd, sched_at, upd = [e["t"] - t0 for e in rec], [], [], None, None

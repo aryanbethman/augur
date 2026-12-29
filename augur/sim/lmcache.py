@@ -11,8 +11,11 @@ and worker and talks to the server through one interface, ``RequestClient``. Her
   the GPU's link, in the order and on the one copy stream per GPU the server uses, all on the virtual clock.
 * ``SimLMCacheWorker`` stands in for the connector's worker half (start_load_kv, wait_for_save, get_finished).
 
+In a replay (``--replay-durations``) the server's cache plays no part: ``ReplayClient`` gives every lookup the answer the
+log has, at the schedule that first saw it, and loads and stores end when the log says.
+
 Not modelled: L2 storage behind the CPU tier, unfull chunks, lazy offload, KV events, fragmentation of the CPU pool.
-Needs ``pip install lmcache``. The numbers are not checked against a real LMCache server yet.
+Needs ``pip install lmcache``. Checked against real LMCache runs: docs/accuracy.md section 9.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from dataclasses import dataclass
 from unittest.mock import patch
 
 from augur.sim.offload import POLLS_AT_STEP_END
+from augur.trace.workload import call_id
 
 try:
     from lmcache.integration.vllm import vllm_multi_process_adapter as _adapter
@@ -42,6 +46,7 @@ CONNECTOR = "LMCacheMPConnector"
 CONNECTOR_MODULE = "lmcache.integration.vllm.lmcache_mp_connector"
 EVICTION_PERIOD_NS = 1_000_000_000  # the server's eviction loop looks at the pool once a second
 NEVER_S = 10**6  # LMCache's wall-clock timeouts, locks' lifetimes and heartbeats: none may fire in a simulation
+NEVER_NS = 10**18  # replay: a copy whose end the log does not have
 # Connector settings augur does not model: refused rather than silently ignored.
 UNMODELLED = ("lmcache.mp.save_unfull_chunk", "lmcache.mp.lazy_offload", "lmcache.mp.transfer_intermediate_tensors",
               "lmcache.mp.server_urls", "lmcache.mp.autostart")
@@ -321,6 +326,50 @@ class Client:
         return s.keys[:n]
 
 
+class ReplayClient(Client):
+    """A logged run's server for one engine: answers and ends of copies from the log (ReplayCost), no cache behind them.
+    Called by: SimEngine."""
+
+    def __init__(self, server: LMCacheServer, log) -> None:
+        super().__init__(server)
+        self.answers = {c: list(a) for c, a in log.lookups.items()}
+        self.loads_end = {c: list(t) for c, t in log.loads_end_ns.items()}
+        self.let_go_ns = log.let_go_ns
+
+    def query_prefetch_status(self, request_id: str):
+        f, left = MessagingFuture(), self.answers.get(call_id(request_id))
+        if not left:
+            return f  # the log ends, or the client gave up, before an answer
+        t, tokens = left.pop(0)
+
+        def answer():
+            self.waiting.pop(request_id, None)
+            f.set_result(tokens)
+        if t <= self.server.now:
+            answer()
+        else:
+            self.waiting[request_id] = t
+            self.server.at(t, answer)
+        return f
+
+    def free_lookup_locks(self, key, tp_size: int, extra_ranges=()):
+        return _done()
+
+    def end_session(self, request_id: str):
+        self.sessions.pop(request_id, None)
+        self.waiting.pop(request_id, None)
+        return _done()
+
+    def store(self, key, after_ns: int, copy):
+        self.server.stored_tokens += key.end - key.start
+        return after_ns  # what the log knows of a store is when it let the blocks go (let_go_ns)
+
+    def retrieve(self, key, skip_tokens: int, after_ns: int, copy):
+        self.server.loaded_tokens += key.end - key.start - skip_tokens
+        left = self.loads_end.get(call_id(key.request_id))
+        return left.pop(0) if left else NEVER_NS
+
+
 class SimLMCacheWorker:
     """The connector's worker half and its GPU's copy stream, with SimOffloadWorker's interface. Called by:
     SimWorker.execute_model, Coordinator (next_end, deliverable)."""
@@ -364,7 +413,9 @@ class SimLMCacheWorker:
             del self._loads[r]
         for r in [r for r, t in self._stores.items() if t <= poll_ns]:
             del self._stores[r]
-        self.finished_sending = {r for r in self._hold & self._ended if r not in self._stores}
+        logged = getattr(self.client, "let_go_ns", None)
+        self.finished_sending = {r for r in self._hold & self._ended
+                                 if (r not in self._stores if logged is None else logged.get(call_id(r), NEVER_NS) <= poll_ns)}
         self._hold -= self.finished_sending
         self._ended &= self._hold | set(self._stores)
         return loaded, None
@@ -379,8 +430,12 @@ class SimLMCacheWorker:
     def next_end(self) -> int | None:
         """The next moment something the engine waits for is there: a load, a store holding a finished request's blocks,
         the answer to a lookup."""
-        held = [t for r, t in self._stores.items() if r in self._hold]
-        return min([*self._loads.values(), *held, *self.client.waiting.values()], default=None)
+        logged = getattr(self.client, "let_go_ns", None)
+        if logged is None:
+            held = [t for r, t in self._stores.items() if r in self._hold]
+        else:
+            held = [logged[c] for r in self._hold & self._ended if (c := call_id(r)) in logged]
+        return min([t for t in (*self._loads.values(), *held, *self.client.waiting.values()) if t < NEVER_NS], default=None)
 
     def deliverable(self, now_ns: int) -> bool:
         end = self.next_end()

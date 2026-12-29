@@ -1340,6 +1340,10 @@ tried against the same runs; 4 GB/s was the closest.
 **LMCache against a real server** (SWE-bench, 50 sessions, 16 GiB; TTFT / latency): 0.33 sync -1.5 / -1.5% and on a repeat
 -3.4 / -3.3%, async -2.0 / -2.0%; 0.36 sync -1.6 / -1.6%. Its runs cannot be replayed yet.
 
+**A real LMCache run replays step for step (2026-12-29).** vLLM 0.33 with LMCache 0.5.9, asynchronous, SWE-bench, 50 sessions, 16 GiB of CPU cache and a 4 GiB KV cache: 24,811 of 24,811 steps identical, with 831 lookups, 445 loads and 32 preemptions. The step log now holds the answer
+of every lookup and the schedule that first saw it (`look`); a replay gives LMCache's own connector these answers and ends loads and stores when the log says, so the simulated cache plays no part. augur's own LMCache runs replay too, on 0.33 and 0.36 (tests). Older logs lack the
+answers and are refused.
+
 **vLLM 0.36.** Six real runs (ShareGPT and SWE-bench, the latter also with 16 GiB of KV offload; sync and async) replay exactly, 51,676
 steps. 0.36 reports a KV copy or pull with the step it ends in, 0.33 with the next one; augur follows whichever is installed. TTFT /
 latency: ShareGPT +2.5 / +2.4% sync, +2.8 / +2.5% async; SWE-bench +1.7 / +1.6%, +0.4 / +0.5%; with offload -1.0 / -1.2%, -1.2 / -0.8%.
@@ -1678,7 +1682,9 @@ Adopted. Left open: `one or two agents, sync`. Its agents nearly fill the KV cac
 from 796 to 891 ms and its latency from 8.62 to 8.77 s, against 746 ms and 8.29 s in both real runs: part of the gap is chance, 4% of latency is not. Recorded runs with KV offload lose up to 3 points in latency (-2.4 -> -4.3 and +1.0 -> -2.8%), so the late front end hid something there.
 
 **Qwen3-4B has the same error and keeps it for now.** Single made-up requests: the shipped price is 2.6 / 4.0 / 3.7% too low at 4,100 / 8,200 / 20,000 tokens, and the API server takes the same time as with the 1.7B. The rule for the 13 recorded runs was that neither
-mean error may rise; with the corrected price TTFT goes from 3.86 to 3.78% and TPOT from 1.24 to 1.12%, but latency from 1.554 to 1.562%. So the profile is unchanged. These runs are mostly busy and hold few steps with one request; new runs at light load would tell more.
+mean error may rise; with the corrected price TTFT goes from 3.86 to 3.78% and TPOT from 1.24 to 1.12%, but latency from 1.554 to 1.562%. So the profile is unchanged. These runs are mostly busy and hold few steps with one request, so eight new workloads at light load decided (blind set 14, same rule as for
+the 1.7B, predictions locked, 16 real runs, none failed): mean absolute error in latency 2.43 -> 2.60%, TTFT 7.6 -> 7.2%, TPOT 3.4 -> 3.6%, and synchronous agents 1 point worse. The profile keeps its price for good. Both predictions had a KV cache of 33,152 tokens, as an earlier
+server that evening; 15 of the 16 real servers had 36,608, which may explain part of the errors both share (TTFT of two agents at a time, async: +34%).
 `scripts/check_real_runs.py` had skipped eight of the 13 (the repaired copies of runs whose originals the filter leaves out); fixed, and all eight replay step for step (39,452 steps).
 
 **Runs with KV offload are 3% off, mostly too fast (8 recorded runs; TTFT 4.7%).** What it is not: a cost of offload in every step (the same made-up batches on a real server with a 16 GiB CPU tier and without: 0.01 ms apart, two runs each), or a different mix of steps.

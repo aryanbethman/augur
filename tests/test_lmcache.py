@@ -1,6 +1,7 @@
 """LMCache's own connector and cache manager inside augur (augur.sim.lmcache). Skipped without the lmcache package."""
 
 import csv
+import glob
 import json
 import random
 
@@ -10,6 +11,7 @@ pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
 
 from augur import cli  # noqa: E402
 from augur.sim.lmcache import mismatch  # noqa: E402
+from augur.verify.replay import compare  # noqa: E402
 
 pytestmark = pytest.mark.skipif(mismatch() is not None, reason=str(mismatch()))
 
@@ -145,3 +147,27 @@ def test_the_eviction_policy_is_lmcaches_own(monkeypatch, tmp_path, sessions, po
     assert policy in type(engines[0].lmcache_server.evictor._eviction_policy).__name__.upper()
     assert s["lmcache"]["eviction_passes"] > 0 and len(rows) == 60
     settled(engines)
+
+
+@pytest.mark.parametrize("mode", ["--async-scheduling", "--no-async-scheduling"])
+@pytest.mark.parametrize("gib", ["4", str(40 * GIB_PER_CHUNK)], ids=["roomy", "evicting"])
+def test_a_logged_run_replays_step_for_step(monkeypatch, tmp_path, sessions, mode, gib):
+    args = ("--workload", sessions, mode, "--lmcache-gib", gib, "--kv-offload-gbps", "2")
+    engines, s, _ = simulate(monkeypatch, tmp_path, *args, "--step-log-vllm", str(tmp_path / "first"))
+    assert s["lmcache"]["loaded_tokens"] > 0
+    (log,) = glob.glob(str(tmp_path / "first.*.jsonl"))
+    assert sum(len(json.loads(line).get("look", ())) for line in open(log)) >= 60  # every call asks once at least
+    # the cache itself plays no part in a replay: a tiny one gives the same steps
+    engines, again, _ = simulate(monkeypatch, tmp_path, *args[:-3], str(4 * GIB_PER_CHUNK), "--replay-durations", log,
+                                 "--step-log-vllm", str(tmp_path / "again"))
+    (log2,) = glob.glob(str(tmp_path / "again.*.jsonl"))
+    result = compare(log, log2)
+    assert result["first_difference"] is None and result["identical_steps"] > 200, result
+    assert again["lmcache"]["loaded_tokens"] == s["lmcache"]["loaded_tokens"]
+
+
+def test_a_log_without_the_answers_is_refused(capsys, monkeypatch, tmp_path, sessions):
+    simulate(monkeypatch, tmp_path, "--workload", sessions, "--step-log-vllm", str(tmp_path / "plain"))
+    (log,) = glob.glob(str(tmp_path / "plain.*.jsonl"))
+    assert cli.main([*BASE, "--workload", sessions, "--lmcache-gib", "1", "--replay-durations", log]) == 2
+    assert "LMCache's answers" in capsys.readouterr().err

@@ -4,7 +4,7 @@
 #   KV_GIB: a small GPU cache, so that turns come back from LMCache. GBPS: this host's measured GPU<->CPU copy rate.
 #   Needs ~15 min of GPU and L1_GIB of host memory. Writes out/real/swe50_lmcache<GIB>[_async].
 #   Compares the prefix hits each call was scheduled with (GPU + LMCache, from vLLM's own step log) and end-to-end times.
-#   There is no step-for-step replay with LMCache yet.
+#   For a step-for-step replay: augur ... --lmcache-gib G --replay-durations OUT/steps.<pid>.jsonl, then augur.verify.replay compare.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 async=${ASYNC:-0}; gib=${L1_GIB:-16}; kv=${KV_GIB:-4}

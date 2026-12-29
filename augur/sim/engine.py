@@ -194,7 +194,10 @@ class SimEngine:
         self.vllm_config = args.create_engine_config(usage_context=usage_context)
         from augur.verify import hooks as vllm_hooks
         vllm_hooks.NEXT_ENGINE_TAG = engine_id if spec.step_log_tag else None
-        lmcache_client = lmcache_server.client() if lmcache_server is not None else None
+        lmcache_client = None
+        if lmcache_server is not None:
+            from augur.sim.lmcache import ReplayClient
+            lmcache_client = ReplayClient(lmcache_server, cost) if hasattr(cost, "lookups") else lmcache_server.client()
         connecting = nullcontext()
         if lmcache_client is not None:
             from augur.sim.lmcache import SimLMCacheWorker, clients_from

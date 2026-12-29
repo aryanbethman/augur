@@ -108,7 +108,7 @@ The summary reports each group. With prefill/decode the groups fill the prefill 
 eviction policy, unmodified (`pip install 'augur[lmcache]'`; vLLM 0.36 needs LMCache 0.6), with augur in place of the
 LMCache server process and the copies. `--lmcache-engines-per-server N` lets N engines share
 a server, so one loads what another stored. Within 3.4% of real LMCache runs in mean TTFT and latency
-(docs/accuracy.md section 9).
+(docs/accuracy.md section 9). A real run's step log replays with it as well.
 
 `--contention on` turns every KV transfer (offload, tiers, prefill/decode
 pulls) into a flow through shared resources (PCIe links, the host's PCIe root

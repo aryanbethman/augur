@@ -661,6 +661,9 @@ def _setup(a, cpu_flags, flags: str = "") -> _Setup:
         except ValueError as e:
             raise _Refused(f"{e}")
         replay_costs = ReplayCost.from_logs(replay_logs)
+        if a.lmcache_gib is not None and any(c.durations and c.lookups is None for c in replay_costs):
+            raise _Refused("--replay-durations with --lmcache-gib needs a log with LMCache's answers (\"look\"), which step logs "
+                           "have since 2026-12-29")
         cost = replay_costs[0]
     else:
         cost = _cost_model(a, mdir, profile, cpu_flags)
@@ -911,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.lmcache_gib is not None:
         for flag, used in (("--kv-offload-gib", bool(a.kv_offload_gib)), ("--dp", a.dp > 1),
                            ("prefill/decode engines", bool(a.prefill_engines)), ("--contention on", a.contention == "on"),
-                           ("--router kv-aware", a.router == "kv-aware"), ("--replay-durations", bool(a.replay_durations)),
+                           ("--router kv-aware", a.router == "kv-aware"),
                            ("an LMCache server shared between --workers", a.workers > 1 and a.lmcache_engines_per_server > 1)):
             if used:
                 print(f"augur: --lmcache-gib does not support {flag} yet", file=sys.stderr)

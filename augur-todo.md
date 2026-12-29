@@ -46,7 +46,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [x] Offload together with prefill/decode and with data parallelism (tests)
 - [x] Further tiers behind the CPU one, with CXL numbers (tests; no CXL hardware to compare with)
 - [x] One CXL pool shared by several engines, with a capped port (tests)
-- [x] LMCache, its own connector and cache manager, one server or shared by engines (real for one server)
+- [x] LMCache, its own connector and cache manager, one server or shared by engines (real for one server: times, and decisions replayed step for step)
 - [x] Transfer contention on PCIe, host memory, tiers and NICs (real on one and two GPUs; larger hosts simulated)
 
 **Workloads**
@@ -76,7 +76,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
 - Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
 
-Order of work from 2026-12-29: 9, then 1.
+Order of work from 2026-12-29: 1.
 
 ## 1. Scale, speed and utility (no new hardware)
 
@@ -118,8 +118,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
    slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
 4. [~] **The other profiles' price of one request:** the profiler timed it on cached data (4-6% too fast at 4,000 to 8,000 tokens). Corrected for Qwen3-1.7B on the RTX 4060 Ti and in `augur.profile` (2026-12-29; TTFT error of
-   eight new workloads 11.7 to 3.8% together with the API server's times). Qwen3-4B: measured (2.6-4.0% too fast), but by its rule not adopted: latency over the 13 recorded runs 1.554 to 1.562%.
-   New runs at light load would decide it. H100 and RTX PRO 6000 need their GPUs.
+   eight new workloads 11.7 to 3.8% together with the API server's times). Qwen3-4B: measured (2.6-4.0% too fast), but not adopted: latency over 13 recorded runs 1.554 to 1.562%,
+   over eight new light workloads 2.43 to 2.60%. Closed. H100 and RTX PRO 6000 need their GPUs.
 5. [ ] **Small errors found on the way:** runs with KV offload are 3% off, mostly too fast: steps beside a load are 0.6-4.3 ms slower in reality, and `--contention on`, which
    models that, makes the recorded runs worse (3.00 to 3.28%), above all AgentX: find out why before touching the default; two agents at a time in synchronous mode are 4% too slow;
    a disconnect takes 0.3 ms, not 1.5; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
@@ -131,7 +131,6 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    five corrections failed on real runs under rules fixed first, and the price stays (docs/accuracy.md section 11; branch `shared-kv-corrections`). The shipped price is 2.9% off in latency over 26 blind workloads.
 8. [ ] **Sharing and decode measurements for the other profiles:** `augur.profile`'s stages shared and decode exist for both RTX 4060 Ti profiles, whole decode steps (`augur.profile_step`)
    for Qwen3-1.7B only, and none of them for the H100 and RTX PRO 6000 (see item 3).
-9. [ ] **LMCache replay:** the step log lacks the lookups' answers and the loads' ends.
 
 ## 3. Standalone and reusable
 
