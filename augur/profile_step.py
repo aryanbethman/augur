@@ -27,13 +27,14 @@ from augur.profile_decode import padded
 
 COUNTS = (1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128)
 SIZES, ANSWER = (32, 400, 1000), 100
+ALONE = (4096, 8000, 20000)  # longer contexts, one request only
 
 
-def batches(max_num_seqs: int, kv_tokens: int, seed: int = 99) -> list[dict]:
+def batches(max_num_seqs: int, kv_tokens: int, seed: int = 99, max_len: int = 8192) -> list[dict]:
     """The workload's requests. Called by: main."""
     rng, t, rows = random.Random(seed), 1.0, []
-    for size in SIZES:
-        for n in (n for n in COUNTS if n <= max_num_seqs and n * (size + ANSWER) <= kv_tokens):
+    for size in (*SIZES, *(size for size in ALONE if size + ANSWER <= max_len)):
+        for n in (n for n in (COUNTS if size in SIZES else COUNTS[:1]) if n <= max_num_seqs and n * (size + ANSWER) <= kv_tokens):
             rows += [{"input_toks": size, "output_toks": ANSWER, "arrival_time_ns": int(t * 1e9),
                       "input_tok_ids": [rng.randrange(1000, 150_000) for _ in range(size)]} for _ in range(n)]
             t += 3.0 + n * (0.04 + size / 9000)
@@ -50,7 +51,7 @@ class CaptureSizes:
 
 def fit(steps: list[tuple[int, float, int, int]]) -> dict:
     """``decode_step`` from (requests, mean KV length, measured ns, priced ns) of decode-only steps: for every length the
-    median of measured less priced per count, at most zero (a real step is not slower than its layers). Called by: main."""
+    median of measured less priced per count, at most zero (a real step is not slower than its layers); beyond ``SIZES`` for one request only. Called by: main."""
     out = {"kv": [], "counts": [], "ns": []}
     for size in SIZES:
         mine = [s for s in steps if size <= s[1] <= size + ANSWER + 1]
@@ -60,6 +61,13 @@ def fit(steps: list[tuple[int, float, int, int]]) -> dict:
             out["kv"].append(size + ANSWER // 2)
             out["counts"].append(list(by))
             out["ns"].append([min(0, round(statistics.median(v))) for v in by.values()])
+    for size in ALONE if out["kv"] else ():  # the other batch sizes keep their value of the longest context they were measured at
+        mine = [m - p for n, kv, m, p in steps if n == 1 and size <= kv <= size + ANSWER + 1]
+        if len(mine) >= ANSWER // 2:
+            last = {**dict(zip(out["counts"][-1], out["ns"][-1])), 1: min(0, round(statistics.median(mine)))}
+            out["kv"].append(size + ANSWER // 2)
+            out["counts"].append(sorted(last))
+            out["ns"].append([last[n] for n in sorted(last)])
     return out
 
 
@@ -69,10 +77,11 @@ def main() -> None:
     p.add_argument("path", type=Path, help="workload: the file to write; fit: the step log of its run")
     p.add_argument("--max-num-seqs", type=int, default=128)
     p.add_argument("--kv-tokens", type=int, default=80_000, help="KV cache of the server, less some room")
+    p.add_argument("--max-model-len", type=int, default=8192, help="the server's (20,100 and more: contexts to 20,000 tokens)")
     p.add_argument("--profile", type=Path)
     a = p.parse_args()
     if a.what == "workload":
-        a.path.write_text("".join(json.dumps(r) + "\n" for r in batches(a.max_num_seqs, a.kv_tokens)))
+        a.path.write_text("".join(json.dumps(r) + "\n" for r in batches(a.max_num_seqs, a.kv_tokens, max_len=a.max_model_len)))
         return
     if not a.profile:
         p.error("fit needs --profile")

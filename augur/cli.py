@@ -284,16 +284,16 @@ def _parser() -> argparse.ArgumentParser:
                         "profile's shared-KV model (what a simulator without vLLM's block ids prices; "
                         "scripts/baselines/run.sh uses it for augur's control run)")
     p.add_argument("--no-chunked-prefill", action="store_true")
-    p.add_argument("--frontend-latency-ms", type=float, default=3.4,
+    p.add_argument("--frontend-latency-ms", type=float, default=1.5,
                    help="API-server time before the engine sees a request (HTTP, hand-off), independent of prompt "
                         "length; counted in TTFT and latency. Plus --frontend-us-per-token per prompt token. "
-                        "Defaults measured with vLLM 0.33 on an i7-12700 with text prompts of 256 to 4,096 tokens "
-                        "(6.5 ms at 1,024); the further wait for the engine's next loop iteration is "
+                        "Defaults measured with vLLM 0.33 on an i7-12700 with token-id prompts of 256 to 20,000 tokens "
+                        "(scripts/frontend_tokens.py; `augur bench` sends text and uses 2.8 ms); the further wait for the engine's next loop iteration is "
                         "simulated, not part of this. Ignored with --replay-durations and --replay-arrivals")
-    p.add_argument("--frontend-us-per-token", type=float, default=3.0,
-                   help="API-server time per prompt token (tokenization, request parsing), added to "
-                        "--frontend-latency-ms; calls still reach the engine in the order they were sent: 3.0 us fits 256, 1,024 and 4,096-token prompts at light load "
-                        "(vLLM 0.33, i7-12700; intake 3.5 / 5.9 / 14 ms, median). Ignored with --replay-durations "
+    p.add_argument("--frontend-us-per-token", type=float, default=0.23,
+                   help="API-server time per prompt token (request parsing), added to "
+                        "--frontend-latency-ms; calls still reach the engine in the order they were sent: 0.23 us fits token-id "
+                        "prompts (intake 1.5 ms at 256 tokens, 6.1 at 20,000, median); text also needs tokenizing, 1.8 us in all (`augur bench`). Ignored with --replay-durations "
                         "and --replay-arrivals")
     p.add_argument("--delivery-latency-ms", type=float, default=2.0,
                    help="the client receives each token this long after the engine emits it (output "

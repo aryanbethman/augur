@@ -14,7 +14,11 @@ contexts; there the kernel's time depends on both (RTX 4060 Ti, Qwen3-1.7B, 360 
 ``fit`` writes the profile's ``decode_attention`` entry: the grid, and for every count two weights that turn the time of
 an even batch into that of an uneven one (``augur.cost.tables``), by relative least squares on the random batches. The
 grid is shifted by what the profile's own table has on top of the bare kernel call, one number per count. Calls
-shorter than ``LAUNCH_NS`` are not used: there the CPU's launches are timed, not the GPU; the profile's table stays.
+shorter than ``LAUNCH_NS`` are not used: there the CPU's launches are timed, not the GPU; the profile's table stays,
+but for one request, whose times are those of ``alone``.
+
+``alone`` one request, whose calls are short and whose KV may fit the GPU's L2: timed back to back behind other work, each call on
+          other blocks, as a server's layers (repeating one cache reads 119 us at 8,192 tokens on an RTX 4060 Ti, layers in turn 148)
 
 One kernel call is timed as in ``augur.profile_shared``: four caches in turn, blocks scattered over the cache.
 """
@@ -29,7 +33,7 @@ import random
 import statistics
 from pathlib import Path
 
-BLOCK, ROTATE = 16, 4
+BLOCK, ROTATE, LAYERS = 16, 4, 28
 LAUNCH_NS = 200_000  # a call launched back to back takes some 0.1 ms even when the kernel needs less (i7-12700)
 CAPTURE = [1, 2, 4, *range(8, 257, 8), *range(272, 1025, 16)]  # vLLM's default graph sizes
 
@@ -100,10 +104,34 @@ def measure(out: Path, max_kv: int, max_num_seqs: int, max_total: int | None, he
             times.append(a.elapsed_time(b) * 1e6 / ROTATE)
         return round(statistics.median(times))
 
+    busy = torch.randn(9000, 9000, device=dev)
+
+    def alone(kv: int, reps: int = 5) -> float:
+        per, q = -(-kv // BLOCK), torch.randn(1, hq, dim, device=dev, dtype=torch.bfloat16)
+        cu, used = torch.arange(2, dtype=torch.int32, device=dev), torch.tensor([kv], dtype=torch.int32, device=dev)
+        turns = min(LAYERS, (nblocks - 1) // per * ROTATE)
+        free = torch.randperm(nblocks - 1, dtype=torch.int32) + 1
+        tables = [free[i // ROTATE * per:(i // ROTATE + 1) * per].view(1, per).to(dev) for i in range(turns)]
+        times = []
+        for _ in range(reps + 1):
+            torch.cuda.synchronize()
+            busy @ busy  # keeps the GPU at work while the calls below are launched
+            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            a.record()
+            for i in range(LAYERS):
+                k, v = caches[i % turns % ROTATE]
+                flash_attn_varlen_func(q, k, v, 1, cu, kv + 1, seqused_k=used, block_table=tables[i % turns], causal=True,
+                                       out=torch.empty_like(q), fa_version=2)
+            b.record()
+            b.synchronize()
+            times.append(a.elapsed_time(b) * 1e6 / LAYERS)
+        return round(statistics.median(times[1:]))
+
     grid = [[n, kv, shot([kv] * n)] for n in counts(max_num_seqs) for kv in kv_lengths(max_kv)
             if n * -(-kv // BLOCK) * BLOCK <= max_total]
     mix = [[m, shot(m)] for m in mixes(max_num_seqs, max_kv, max_total)]
-    out.write_text(json.dumps({"gpu": torch.cuda.get_device_name(0), "heads": list(heads), "grid": grid, "mix": mix}))
+    out.write_text(json.dumps({"gpu": torch.cuda.get_device_name(0), "heads": list(heads), "grid": grid, "mix": mix,
+                               "alone": [[kv, alone(kv)] for kv in kv_lengths(max_kv)]}))
 
 
 def fit(data: dict, profile: dict) -> dict:
@@ -136,7 +164,10 @@ def fit(data: dict, profile: dict) -> dict:
         weights.append([round(float(w), 4) for w in np.linalg.lstsq(r[:, :2], r[:, 2], rcond=None)[0]] if len(r) > 7 else [0.0, 0.0])
     shift = {n: int(np.interp(n, same, extra)) for n in grid}
     values = {n: [round(ns + shift[n] if ns >= LAUNCH_NS else table.lookup(0, 0, n, kv)) for kv, ns in zip(*grid[n])] for n in grid}
-    return {"counts": list(grid), "ns": [[grid[n][0], values[n]] for n in grid], "uneven": weights}
+    ns = [[grid[n][0], values[n]] for n in grid]
+    if 1 in grid and data.get("alone"):  # shots of before 2026-12-29 lack it
+        ns[list(grid).index(1)] = [list(column) for column in zip(*data["alone"])]
+    return {"counts": list(grid), "ns": ns, "uneven": weights}
 
 
 def store(profile_path: Path, entry: dict, data: dict) -> None:

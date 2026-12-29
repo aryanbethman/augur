@@ -61,6 +61,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [x] `augur.profile`: profile a new GPU or model (real, two models)
 - [x] No profile: `--cost roofline` from datasheet numbers (25-40% off), `--cost fixed`, and scales fitted on one real run
 - [x] A warning and a count when a run goes beyond its profile
+- [x] The API server's and the client's time around the engine, for token-id and for text prompts (real)
 
 **Checking and research tools**
 - [x] Step logs, exact replay, per-step price check, error breakdown, trace client for real servers (real)
@@ -75,7 +76,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
 - Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
 
-Order of work from 2026-12-29: 4 and 5 (real runs in progress), 9, then 1.
+Order of work from 2026-12-29: 4 (Qwen3-4B), 5 (offload first), 9, then 1.
 
 ## 1. Scale, speed and utility (no new hardware)
 
@@ -116,11 +117,10 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 
 3. [ ] **The shared-KV curve of the other shipped profiles** (H100, RTX PRO 6000). Without it they price prefix-cached workloads too
    slow, by 10-12% on Qwen3-4B multi-turn. `augur.profile_shared measure --grid all`, then `fit --profile`, under a minute on each GPU.
-4. [~] **A decode step with one request is 4-6% too fast at 4,000 to 8,000 tokens of context** (found 2026-12-29 while looking into OpenHands, whose own 4-5% are item 7's: steps with nothing shared
-   are 0.1% off). The profiler times its attention call on one cache again and again; below about 8,000 tokens the KV fits the RTX 4060 Ti's 32 MB L2, on a server the other layers push it out.
-   Measured anew with 28 caches in turn; new real runs decide. Then fix `augur.profile`, or every new profile (H100) gets the same error.
-5. [~] **The front end:** 3.4 ms + 3.0 us a token holds for text prompts only. With token ids, which the trace client sends, it is 1.5 ms + 0.23 us (6 ms at 20,000 tokens, where augur adds 63); text today 2.8 ms + 1.8 us.
-   Tested together with item 4. Open besides: a disconnect takes 0.3 ms, not 3.4; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
+4. [~] **The other profiles' price of one request:** the profiler timed it on cached data (4-6% too fast at 4,000 to 8,000 tokens). Corrected for Qwen3-1.7B on the RTX 4060 Ti and in `augur.profile` (2026-12-29; TTFT error of
+   eight new workloads 11.7 to 3.8% together with the API server's times). Qwen3-4B: attention measured anew, whole steps to follow. H100 and RTX PRO 6000 need their GPUs.
+5. [ ] **Small errors found on the way:** runs with KV offload came out up to 3 points worse once the API server's time was right, so it hid something there; two agents at a time in synchronous mode are 4% too slow;
+   a disconnect takes 0.3 ms, not 1.5; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
    prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024 and 4,096 simulated GPUs kv-aware

@@ -47,7 +47,7 @@ SRC = os.environ.get("AUGUR_FORK", f"{HOME}/llmss-vllm-sim-20261114") + "/worklo
 BASE_FILES = {"sharegpt": "sharegpt-qwen3-32b-300-sps10.jsonl", "swe": "swe-bench-qwen3-30b-a3b-50-sps0.2.jsonl"}
 # engine settings per kind: the real runs' (block counts of out/baselines/sharegpt300 and swe50)
 ENGINE = {"sharegpt": dict(max_model_len=8192, blocks=5334), "swe": dict(max_model_len=24576, blocks=5480)}
-FRONT_S, FRONT_PER_TOKEN_S, DELIVERY_S = 3.4e-3, 3e-6, 2e-3  # augur's default front end and delivery, which BLIS lacks
+FRONT_S, FRONT_PER_TOKEN_S, DELIVERY_S = 1.5e-3, 0.23e-6, 2e-3  # augur's default front end and delivery, which BLIS lacks
 SEQS, BATCHED = 128, 2048
 # default load per GPU: the real runs' rates (sharegpt300 10 req/s, swe50 0.2 sessions/s) and the entries per GPU
 PER_GPU = {"sharegpt": 100, "swe": 12}

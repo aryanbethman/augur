@@ -37,6 +37,10 @@ import numpy as np
 from augur.trace.metrics import ensure_parent_dir
 
 
+# Client send to engine for text prompts of 256 to 4,096 tokens (scripts/frontend_intake.sh, vLLM 0.33, i7-12700)
+TEXT_FRONTEND = ["--frontend-latency-ms", "2.8", "--frontend-us-per-token", "1.8"]
+
+
 def _arrival_offsets(requests, args) -> list[float]:
     """vLLM's own get_request arrival schedule, on a fake clock (no sleeping)."""
     from vllm.benchmarks import serve
@@ -161,8 +165,8 @@ def main(argv=None) -> int:
     requests = get_samples(args, tokenizer)
     offsets = _arrival_offsets(requests, args)
 
-    if "--cost" not in augur_args:
-        augur_args = ["--cost", "auto"] + augur_args
+    # The server tokenizes a benchmark's text prompts; augur's own defaults are for token ids. Flags given later win.
+    augur_args = ["--cost", "auto", *TEXT_FRONTEND, *augur_args]
     base = args.step_time_scale
     f = args.sensitivity / 100
     scales = [base * (1 - f), base, base * (1 + f)] if f > 0 else [base]

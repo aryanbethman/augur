@@ -46,3 +46,10 @@ def test_the_shipped_profile_is_what_its_shots_give():
     assert fit(shots, p) == p["decode_attention"]
     shared = shared_fit(read_shots(path.parent / "shared-kv-shots" / f"{g}.csv" for g in ("main", "second", "third", "long")))
     assert {k: shared[k] for k in p["shared_kv"]} == p["shared_kv"]
+
+
+def test_one_request_takes_the_times_measured_alone():
+    p = json.loads(gzip.decompress(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B").read_bytes()))
+    grid = [[n, kv, 300_000 + n * kv] for n in (1, 2) for kv in (16, 4096)]
+    entry = fit({"grid": grid, "mix": [], "alone": [[16, 9000], [4096, 81000]]}, p)
+    assert entry["ns"][0] == [[16, 4096], [9000, 81000]] and entry["ns"][1] == fit({"grid": grid, "mix": []}, p)["ns"][1]

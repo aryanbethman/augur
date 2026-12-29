@@ -243,14 +243,12 @@ first; both systems were throughput-bound, and the per-call times still agree.
 constants around it, measured on the 6 req/s run by lining up the client's
 send times with the engine's step log (same clock):
 
-- `--frontend-latency-ms`, default 3.4, plus `--frontend-us-per-token`,
-  default 3.0: client send to the engine process (HTTP, tokenization,
-  hand-off); 6.5 ms for a 1,024-token prompt. Constant to within about 1 ms for
-  298 of 300 requests at 1,024 tokens. With the engine idle at light load,
-  median intake was 3.5 / 5.9 / 14 ms for 256 / 1,024 / 4,096-token text
-  prompts (fit: 3.0 ms + 3.0 us per token, 95% interval 2.6-3.5 us). With it,
-  median TTFT at 4,096 tokens moves from −1.3% to +0.9%; at 256 tokens augur
-  stays about 7 ms high for another reason.
+- `--frontend-latency-ms`, default 1.5, plus `--frontend-us-per-token`, default 0.23: client send to the engine process (HTTP, parsing, hand-off) for
+  token-id prompts, which the trace client sends. Measured 2026-12-29 with single made-up requests on an idle engine (`scripts/frontend_tokens.py`, 165
+  requests, median): 1.5 / 1.7 / 2.4 / 3.6 / 6.1 ms at 256 / 1,024 / 4,096 / 8,192 / 20,000 tokens. Until then augur used 3.4 ms + 3.0 us, from text
+  prompts, and so sent a 20,000-token prompt 57 ms late.
+- `augur bench` stands for text prompts, which the server also tokenizes: 2.8 ms + 1.8 us a token (intake 3.0 / 5.1 / 11.3 ms at 256 / 1,024 / 4,096 tokens
+  on an idle engine; the November run gave 3.5 / 5.9 / 14 ms with a slower CPU setting).
 - `--delivery-latency-ms`, default 2 (8 until 2026-12-26): engine emits a token to the client
   having it (output processing, detokenization, streaming, client parse). It
   does not accumulate: mean client inter-token latency equals the engine's. It grows with the step's batch: median
@@ -265,8 +263,8 @@ Replaying the real run with each request arriving at its client send time
 plus a constant 6 ms, instead of at its logged engine arrival, still gives
 775 of 778 steps with identical decisions (726 with no delay, 549 with 15 ms).
 Without the two constants light-load TTFT reads 12% low (−11.7% mean at 2
-req/s). Both were measured with vLLM 0.33 on an i7-12700 with text prompts;
-other hosts will differ, and token-id prompts (the trace client) are untested.
+req/s). (These figures are from November, with the constants of then.) Both were
+measured with vLLM 0.33 on an i7-12700; other hosts will differ.
 
 **KV offload against real vLLM.** SWE-bench 50 sessions with a 16 GiB CPU
 tier, Qwen3-1.7B, RTX 4060 Ti; augur at the measured PCIe rate (12.7 GB/s
@@ -1653,6 +1651,31 @@ of CPU time by the line measured above was tried first on runs already seen; it 
 
 Both tenant workloads get worse by more than 2 points and TTFT gets worse on average, so the gain of the fourth test did not repeat: the correction helps agents and overloaded tenants and hurts tenants at a moderate load. The price stays as shipped and the
 corrections stay on the branch `shared-kv-corrections`. Over the 26 workloads of sets 10 to 12, all predicted before they ran, the shipped price is 2.9% off in mean latency; the worst is an overloaded GPU with shared prompts (-10.6% latency, -34.8% TTFT).
+
+**Two wrong constants, found, measured and corrected (2026-12-29, blind set 13).** Recorded steps with one request came out too fast, more so the longer the context up to about 8,000 tokens.
+
+- **The cause is the profiler.** It times the attention call on one cache again and again. Below about 8,000 tokens the KV of one request fits the 32 MB L2 of this GPU, so the call reads cached data; on a server the other layers push it out. At 8,192 tokens
+  the profile had 93 us, the same cache repeated takes 119 us and 28 layers in turn 148 us; from 12,288 tokens on they agree within 3%. `augur.profile_decode` now times one request with its layers in turn, behind other work so that the GPU and not the
+  CPU sets the pace. The whole step of a server was then measured with single made-up requests of 256 to 20,000 tokens. The old price was 0.8 / 4.2 / 6.4% too low at 1,000 / 4,100 / 8,200 tokens and right at 20,000. Two and more requests keep their
+  price: steps with little sharing are within about 1% there. The Qwen3-4B, H100 and RTX PRO 6000 profiles still have the old values.
+- **The API server** with token-id prompts: section 3.
+
+Both were tested together under a rule written first. Old recordings (153): TTFT error 3.60 -> 3.22%, latency 2.15 -> 2.13%. Eight new workloads, mostly at light load, predictions locked, 16 real runs, none failed. Error of the mean, before -> after, %:
+
+| Workload | TTFT | TPOT | Latency |
+| --- | --- | --- | --- |
+| one or two agents, sync | +20.5 -> +17.3 | +5.2 -> +5.5 | +5.9 -> +5.7 |
+| documents nobody shares, sync | +1.2 -> +0.5 | +0.8 -> +0.8 | +1.1 -> +0.9 |
+| agents, sync | +19.2 -> -4.1 | -0.4 -> -0.2 | +0.1 -> -0.2 |
+| multi-turn, sync | +11.7 -> +2.2 | +1.6 -> +1.7 | +1.8 -> +1.7 |
+| one or two agents, async | +11.0 -> -3.1 | -0.1 -> +0.3 | +0.4 -> +0.1 |
+| documents nobody shares, async | +2.1 -> +1.6 | +1.7 -> +1.7 | +1.8 -> +1.7 |
+| agents, async | +22.1 -> 0.0 | -0.9 -> -0.3 | -0.5 -> -0.6 |
+| multi-turn, async | +5.5 -> -1.4 | -0.6 -> -0.6 | -0.4 -> -0.6 |
+| mean absolute error | 11.7 -> 3.8 | 1.4 -> 1.4 | 1.5 -> 1.4 |
+
+Adopted. Left open: `one or two agents, sync`. Its agents nearly fill the KV cache, and a few calls differ by seconds because another prompt was evicted (the median call is 1.7 ms off). With every session's arrival moved by up to 50 ms, eight times, augur's TTFT ranges
+from 796 to 891 ms and its latency from 8.62 to 8.77 s, against 746 ms and 8.29 s in both real runs: part of the gap is chance, 4% of latency is not. Recorded runs with KV offload lose up to 3 points in latency (-2.4 -> -4.3 and +1.0 -> -2.8%), so the late front end hid something there.
 
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above
