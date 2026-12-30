@@ -1568,23 +1568,23 @@ locked first; two repetitions, fresh servers per run, no failed call. Mean laten
 A single round-robin run says little about TTFT here. Every real latency lies above
 augur's whole range, so augur being too fast is not chance.
 
-**The API-server times behind the next three tables are old (found 2026-12-30).** They ran with 3.4 ms + 3.0 us per prompt token, before
-the correction to 1.5 ms + 0.23 us. With the current times the default router's mean TTFT is 543 ms, not 591, at 1,024 GPUs with
-64 prompts, and 555, not 602, at 16,384 with 1,024. The kv-aware rows shift too, by an amount not yet measured, so the percentages between routers may change. They are being run again.
+**Which API-server times these tables use (2026-12-30).** The first versions of the next three tables ran with 3.4 ms + 3.0 us per prompt token, from before
+the correction to 1.5 ms + 0.23 us. The tables at 1,024 and 4,096 GPUs below are new runs with the current times. The one at 16,384 is still the old one: its first row is
+555 ms with the current times, not 602; the other three are running again. The engine counts under the tables come from the old runs.
 
 **Routers with shared prompts at 1,024 GPUs (simulated, one run each).** Llama-3.1-70B on 4 H100s per engine, 256 engines, 3,200 SWE-bench sessions (48,960 calls), an 8,192-token system
 prompt per group of sessions. 99.7% of the steps lie beyond the H100 profile, which has no shared-KV price either: read the order, not the milliseconds.
 
 | System prompts, router | TTFT mean / p99, ms | TPOT, ms | Prefix hits | Engine steps |
 | --- | --- | --- | --- | --- |
-| 4, default | 595 / 4,538 | 60 | 94.2% | 1.61 million |
-| 4, thresholds 4 and 1.0 | 958 / 5,472 | 61 | 89.9% | 1.60 million |
-| 4, kv-aware | 461 / 1,645 | 56 | 94.5% | 1.63 million |
-| 64, default | 591 / 2,226 | 88 | 95.1% | 0.40 million |
-| 64, thresholds 4 and 1.0 | 1,246 / 8,934 | 65 | 86.2% | 1.61 million |
-| 64, kv-aware | 441 / 1,389 | 56 | 94.7% | 1.66 million |
+| 4, default | 600 / 5,173 | 62 | 93.9% | 1.60 million |
+| 4, thresholds 4 and 1.0 | 856 / 5,304 | 60 | 90.2% | 1.60 million |
+| 4, kv-aware | 421 / 1,619 | 56 | 94.5% | 1.63 million |
+| 64, default | 543 / 2,106 | 88 | 95.1% | 0.39 million |
+| 64, thresholds 4 and 1.0 | 1,195 / 7,904 | 64 | 86.6% | 1.62 million |
+| 64, kv-aware | 402 / 1,353 | 56 | 94.7% | 1.65 million |
 
-kv-aware is best in both cases. The thresholds that repaired the default on two engines have the worst TTFT here: they give up prefix hits. With 64 prompts the default sends all
+kv-aware is best in both cases: its mean TTFT is 30% below the default's with 4 prompts and 26% with 64. The thresholds that repaired the default on two engines have the worst TTFT here: they give up prefix hits. With 64 prompts the default sends all
 48,960 calls to 64 of the 256 engines, one per prompt; 192 stand idle. With 4 prompts every engine gets
 calls, but three get about 1,000 each where the average is 191.
 
@@ -1593,15 +1593,15 @@ calls, but three get about 1,000 each where the average is 191.
 
 | System prompts, router | TTFT mean / p99, ms | TPOT, ms | Prefix hits | Engine steps | Last call done after |
 | --- | --- | --- | --- | --- | --- |
-| 256, default | 597 / 2,287 | 87 | 95.1% | 1.56 million | 533 s |
-| 256, kv-aware | 443 / 1,409 | 56 | 94.6% | 6.62 million | 488 s |
-| 64, default | 1,353 / 8,421 | 74 | 85.7% | 5.16 million | 860 s |
-| 64, kv-aware | 448 / 1,435 | 56 | 94.6% | 6.52 million | 484 s |
+| 256, default | 549 / 2,190 | 88 | 95.1% | 1.55 million | 532 s |
+| 256, kv-aware | 404 / 1,357 | 56 | 94.7% | 6.62 million | 483 s |
+| 64, default | 1,323 / 8,577 | 75 | 85.4% | 5.15 million | 778 s |
+| 64, kv-aware | 408 / 1,396 | 56 | 94.6% | 6.51 million | 481 s |
 
-- **kv-aware does not change with size:** 441 ms at 1,024 GPUs, 443 and 448 ms here.
-- **With 50 sessions per prompt the default does as at 1,024 GPUs** (591 and 597 ms). With 200 its mean TTFT is 3.0 times
+- **kv-aware does not change with size:** 402 ms at 1,024 GPUs with 64 prompts, 404 and 408 ms here.
+- **With 50 sessions per prompt the default does as at 1,024 GPUs** (543 and 549 ms), and kv-aware's mean TTFT is again 26% lower. With 200 the default's is 3.2 times
   kv-aware's and its hit rate falls by 9 points. The likely reason is its imbalance rule (more than 64 calls in flight above the emptiest engine), which then sends calls away from their prefix.
-- **Engines used by the default** (both runs repeated with their calls written out, same steps and TTFT): with 256 prompts 256 of the 1,024, one per prompt, and 768 stand idle.
+- **Engines used by the default** (the two old runs repeated with their calls written out, same steps and TTFT): with 256 prompts 256 of the 1,024, one per prompt, and 768 stand idle.
   With 64 prompts all 1,024 get calls, one of them 1,246 where the average is 191 and the next has 317.
 
 **The same at 16,384 GPUs (simulated, one run each, 2026-12-30).** 4,096 engines, 51,200 sessions (783,360 calls), the same load per engine. 1,024 prompts are 50 sessions each, 64 prompts 800.
@@ -1614,9 +1614,9 @@ calls, but three get about 1,000 each where the average is 191.
 | 64, default | 767 / 346 / 6,351 | 60 | 92.0% | 24.47 million | 562 s |
 | 64, kv-aware | 460 / 333 / 1,650 | 56 | 94.5% | 26.06 million | 487 s |
 
-- **kv-aware is again best and nearly constant:** 441 to 460 ms over all three sizes.
-- **With 50 sessions per prompt the gap is the same at every size:** kv-aware's mean TTFT is 25 to 26% lower.
-- **With 64 prompts the gap is 40%, against 67% at 4,096 GPUs, and it is in the tail:** the medians are 4% apart, the p99 is 3.8 times kv-aware's. So the default does not simply get worse with more
+- **kv-aware is again best:** 444 and 460 ms, as in the old runs at the smaller sizes (441 to 461).
+- **With 50 sessions per prompt the gap was the same at every size with the old times:** kv-aware's mean TTFT 25 to 26% lower. With the current times it is 26% at 1,024 and at 4,096 GPUs; 16,384 is running.
+- **With 64 prompts the gap is 40%, against 67% at 4,096 GPUs (old times in both; 69% there now), and it is in the tail:** the medians are 4% apart, the p99 is 3.8 times kv-aware's. So the default does not simply get worse with more
   sessions per prompt: 800 do better than 200. Why is not known: engines were not counted at this size, and each case ran once.
 
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
