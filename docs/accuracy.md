@@ -987,7 +987,7 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   - A completion can reach the router or a session no earlier than the delivery latency after it. So workers advance
     in windows bounded by that latency, or by 1 s of arrivals when the router reads neither completions nor engine
     state and no session call is in flight.
-  - Routers that read engine state (kv-aware) stop the workers at every arrival. Least-loaded reads only each
+  - Routers that read engine state (kv-aware) stop the workers at every arrival (since 2026-12-30: every 1.5 ms at most, below). Least-loaded reads only each
     engine's number of unfinished requests, which can drop no earlier than the start of the step that ends a call
     (since 2026-12-06), so main routes every arrival up to that instant from the loads the workers last reported.
 - **Byte-identical to one process:**
@@ -1081,7 +1081,13 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
 | 256 engines, kv-aware, 64 shared prompts | 295 s | 299 s |
 | 1,024 engines, kv-aware, 64 shared prompts | 1,803 s | 1,451 s |
 
-  Another simulation, using about one core, ran beside most of these. kv-aware gains little because the workers still stop at every arrival.
+  Another simulation, using about one core, ran beside most of these. kv-aware gains little because in these runs the workers still stopped at every arrival.
+- **Workers run ahead for routers that read engine state (2026-12-30).** A call routed at t reaches its engine no earlier than t + `--frontend-latency-ms` (1.5 ms), so with kv-aware,
+  sharing-aware and least-loaded the workers now run that far past the next arrival, report each load change with its time, and the main process replays
+  landings, load changes and arrivals in time order. One stop then serves every arrival in 1.5 ms. One process against 2 to 6 workers: 440 random small configurations identical
+  (80 of them prefill/decode; vLLM 0.33 and 0.36; front end delays of 0 to 60 ms; 46,630 calls, 1,077,222 steps). They first found an error in this change, before it was committed: a call
+  sent by a session within the window saw loads from the window's end (`tests/test_parallel.py` has the case). The speed is being measured.
+- **The check for steps shorter than the workers rely on was too strict:** it stopped a prefill/decode run with KV offload at a step of 96 ns that only waited for KV. Such steps give no token and are now left out.
 - **Two errors of the one-process loop found that way (2026-12-30).** After a step that computed nothing but preempted a request,
   left KV stores to submit or reported a transfer, vLLM's loop sleeps 1 ms and steps again. augur took that step at the next event of any engine. It now
   sleeps too. And the draws for `--spec-accept-rate` were seeded with a step count that included empty steps. The eight recorded offload runs keep the same errors

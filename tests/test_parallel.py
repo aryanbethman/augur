@@ -85,6 +85,15 @@ CASES = {
     "dp2 sync flat": ("flat", DP + ["--router", "round-robin", "--no-async-scheduling"]),
     "dp2 async least-loaded sessions": ("sessions", DP + ["--router", "least-loaded", "--async-scheduling"]),
     "kv-aware async flat": ("flat", FIXED + ["--router", "kv-aware", "--async-scheduling"]),
+    "kv-aware many calls in one front end delay": ("flat", FIXED + ["--router", "kv-aware", "--frontend-latency-ms", "60"]),
+    "kv-aware sync sessions, slow front end": ("sessions", FIXED + ["--router", "kv-aware", "--no-async-scheduling",
+                                                                     "--frontend-latency-ms", "25"]),
+    # a call that ends early in a window sends its session's next one, which must not see the loads of the window's end
+    "least-loaded async sessions, slow front end": ("sessions", FIXED + ["--router", "least-loaded", "--async-scheduling",
+                                                                         "--frontend-latency-ms", "25"]),
+    "kv-aware no front end delay": ("sessions", FIXED + ["--router", "kv-aware", "--frontend-latency-ms", "0"]),
+    "timeout capped least-loaded, slow front end": ("flat", FIXED + ["--router", "least-loaded", "--request-timeout-s", "1",
+                                                                     "--max-concurrency", "9", "--frontend-latency-ms", "40"]),
     "sharing-aware async sessions": ("sessions", TABLES + ["--router", "sharing-aware", "--async-scheduling"]),
     "round-robin filler prompts": ("lengths", FIXED + ["--router", "round-robin", "--filler-vocab", "150000"]),
     "cache-aware filler prompts": ("lengths", FIXED + ["--router", "cache-aware", "--filler-vocab", "150000"]),
@@ -159,6 +168,22 @@ def test_workers_refuse_what_they_cannot_split(tmp_path, workload):
         for p in pool.map(refused, ([*pd, "--pd-contention", "decode"], [*pd, "--request-timeout-s", "5"],
                                     [*pd, "--pd-link-latency-ns", "0"])):
             assert p.returncode == 2 and "--workers > 1 does not support" in p.stderr
+
+
+def test_workers_stop_at_a_token_step_shorter_than_they_rely_on(monkeypatch):
+    """A step that only waits for KV may be shorter: it gives no token."""
+    from types import SimpleNamespace
+
+    from augur.cost import SeqWork, StepShape
+    from augur.sim import parallel
+    monkeypatch.setattr(parallel.Coordinator, "_log_step", lambda self, eng, start, ns, sh: None)
+    shard = object.__new__(parallel._Shard)
+    eng = SimpleNamespace(async_sched=False, ctx=SimpleNamespace(gpu_floor_ns=500_000, cpu_fixed_ns=300_000))
+    token = StepShape(seqs=(SeqWork(1, 64, True),))
+    shard._log_step(eng, 0, 96, StepShape(seqs=()))
+    shard._log_step(eng, 0, 800_000, token)
+    with pytest.raises(RuntimeError, match="--workers 1"):
+        shard._log_step(eng, 0, 799_999, token)
 
 
 @pytest.mark.parametrize("why", ["last_preempted", "stores_left", "last_kv_report"])

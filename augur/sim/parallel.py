@@ -19,7 +19,9 @@ Why the order is the same. Engines meet only through the router and through sess
   call's successor (``_Shard.bound``), and main may run to that plus delivery.
 * ``Router.needs`` says what a placement reads. "none": nothing from the engines (round-robin, hashes, ...), so
   main routes a whole window at once. "completions": in-flight counts, which are exact inside that window.
-  "engines": the engines' queue lengths and KV events, so the workers stop at every arrival instant and report.
+  "engines": the engines' queue lengths and KV events at the arrival. A call routed at t reaches its engine no earlier than
+  t + the front end's delay, so the workers run that far past the next arrival, report every change with its time, and main
+  replays landings, load changes and arrivals in time order (``_replay``); without a delay they stop at every arrival.
   "load": only waiting + running requests, which change only when a call finishes (``_Shard.bound(finish=True)``
   says the earliest that can happen), so the workers report their loads and main routes every arrival up to then.
 
@@ -41,8 +43,8 @@ import multiprocessing as mp
 import time
 import traceback
 from array import array
+from collections import defaultdict, deque
 from types import SimpleNamespace
-from collections import defaultdict
 
 from augur.cost import SeqWork, StepShape
 from augur.sim.coordinator import ARRIVAL, STEP_DONE, Coordinator, _Event, install_step_log_clock
@@ -163,6 +165,10 @@ class _Shard(Coordinator):
         self.landings: list = []
         self._done: list = []
         self.w: dict[str, tuple] = {}  # call id -> (tool wait of its successor, or 0, and its engine)
+        self._watch = False  # the router reads loads: report each change as (time, engine, load), -1 for before the window
+        self._reported = dict.fromkeys(self.by_id, 0)  # as last reported
+        self._stirred: set = set()  # engines whose load may have changed in this instant
+        self.changes: list[tuple] = []
 
     def bound(self, until: int, finish: bool = False) -> int:
         """The earliest a call that has a ``w`` can finish, plus its w (module docstring); INF if none. With `finish`,
@@ -203,25 +209,43 @@ class _Shard(Coordinator):
 
     def _log_step(self, eng, start, ns, sh) -> None:
         floor = eng.ctx.gpu_floor_ns + (0 if eng.async_sched else eng.ctx.cpu_fixed_ns)
-        if sh is not None and ns < floor:
+        if sh is not None and sh.seqs and ns < floor:  # a step that only waits for KV gives no token, so it may be shorter
             raise RuntimeError(f"a step of {ns} ns is shorter than the {floor} ns the workers rely on: run with --workers 1")
         super()._log_step(eng, start, ns, sh)
 
     def handle(self, msg) -> tuple:
         """Main's request to advance, and the answer to it. Called by: _serve."""
         _, until, admits, needs = msg
+        self._watch = needs in ("engines", "load")
         for t, eid, call, w in admits:
             self.ship(t, self.by_id[eid], call, w)
+        self._note_loads(-1)
         self._drain(None if until >= INF else until)
-        landings, self.landings = self.landings, []
-        loads = needs in ("engines", "load")
-        return (landings, {e.engine_id: type(e).load(e) + self.queued[e.engine_id] for e in self.engines}  # not main's patched load
-                if loads else None, self._q[0].t if self._q else INF, self.bound(until),
+        landings, self.landings, changes, self.changes = self.landings, [], self.changes, []
+        return (landings, changes, self._q[0].t if self._q else INF, self.bound(until),
                 self.bound(until, True) if needs == "load" else INF)
+
+    def _note_loads(self, t: int) -> None:
+        """Called by: handle (calls main just sent), _start_steps (the end of an instant)."""
+        for e in self._stirred if self._watch else ():
+            n = type(e).load(e) + self.queued[e.engine_id]  # not main's patched load
+            if n != self._reported[e.engine_id]:
+                self._reported[e.engine_id] = n
+                self.changes.append((t, e.engine_id, n))
+        self._stirred.clear()
+
+    def _start_steps(self) -> None:
+        super()._start_steps()
+        self._note_loads(self.now)
+
+    def _after_step(self, eng) -> None:
+        self._stirred.add(eng)
+        super()._after_step(eng)
 
     def ship(self, t: int, eng, call, w) -> None:
         """A call main routed here, reaching its engine at ``t``. Called by: handle."""
         self.queued[eng.engine_id] += 1
+        self._stirred.add(eng)
         if w is not None:
             self.w[call.call_id] = (w, eng)
         if call.cancel_ns is not None:
@@ -232,6 +256,7 @@ class _Shard(Coordinator):
     def _on_arrival(self, ev) -> None:
         if ev.kind == "wabort":
             eng, call = ev.payload
+            self._stirred.add(eng)
             cid = call.call_id
             if cid not in self._abort_at:
                 return  # finished before
@@ -247,6 +272,7 @@ class _Shard(Coordinator):
         if ev.kind != "wadmit":
             return super()._on_arrival(ev)
         eng, call = ev.payload
+        self._stirred.add(eng)
         self.queued[eng.engine_id] -= 1
         if call.call_id in self._gone:
             self._gone.remove(call.call_id)
@@ -263,6 +289,7 @@ class _Shard(Coordinator):
         self._abort_at.pop(call_id, None)
 
     def _on_step_done(self, ev) -> None:
+        self._stirred.add(ev.payload[0])
         eid = ev.payload[0].engine_id
         # A landing the loop applies inline (seq 0) comes after the queued ones of its instant, in engine order;
         # the queued ones in the order their steps were started.
@@ -485,24 +512,53 @@ class ParallelCoordinator(Coordinator):
         """What the workers did in the window sent last; its landings are applied here, in the single-process order."""
         self._pending = False
         self._pend_b = INF
-        landings = []
+        landings, changes = [], []
         for i, conn in enumerate(self._conns):
             lands, loads, self._next_event[i], self._wb[i], self._fin[i] = receive(conn)
             landings += lands
-            if loads:
-                self._load.update(loads)
+            changes += loads
         landings.sort(key=lambda land: land[:4])
-        for t, phase, at, eid, events, firsts, done in landings:
-            self.now, self._ctx = t, (t, phase, at, eid)
-            if events:
-                self.router.observe(eid, events)
-            for cid in firsts:
-                self.router.first_token(self._calls[cid], t)
-            for cid, first_sched, cached, preempted, times, aborted in done:
-                rec = self._records[cid]
-                rec.first_sched_ns, rec.cached_tokens, rec.num_preemptions = first_sched, cached, preempted
-                rec.token_times = times
-                self._finish(cid, rec, self._call_engine[cid], aborted)
+        if self._state:
+            self._landings = deque(landings)
+            self._changes = deque(sorted(changes, key=lambda change: change[0]))
+            return  # _replay applies them
+        for land in landings:
+            self._land(land)
+
+    def _land(self, landing: tuple) -> None:
+        """Called by: _collect, _replay."""
+        t, phase, at, eid, events, firsts, done = landing
+        self.now, self._ctx = t, (t, phase, at, eid)
+        if events:
+            self.router.observe(eid, events)
+        for cid in firsts:
+            self.router.first_token(self._calls[cid], t)
+        for cid, first_sched, cached, preempted, times, aborted in done:
+            rec = self._records[cid]
+            rec.first_sched_ns, rec.cached_tokens, rec.num_preemptions = first_sched, cached, preempted
+            rec.token_times = times
+            self._finish(cid, rec, self._call_engine[cid], aborted)
+
+    def _replay(self, until: int) -> None:
+        """Main's events up to and including ``until``, each with what the engines had done before its instant. The workers
+        have done every instant before ``until``, and nothing routed here reaches an engine earlier. Called by: _loop."""
+        landings, changes, q = self._landings, self._changes, self._q
+        while True:
+            t = q[0].t if q and q[0].t <= until else INF
+            if landings and landings[0][0] < t:
+                self._land(landings.popleft())  # may queue an event before t, so the loads wait
+                continue
+            while changes and changes[0][0] < t:
+                _, eid, n = changes.popleft()
+                self._load[eid] = n
+            if t < INF:
+                if t >= self._limit:
+                    raise RuntimeError(f"a call routed at {self.now} can matter at {self._limit}, before the workers' {until}: run with --workers 1")
+                ev = heapq.heappop(q)
+                self.now, self._ctx = t, (t, 0, 0, 0)
+                self._on_arrival(ev)
+            else:
+                return
 
     def _bound(self) -> int:
         """Before this, nothing a call still out there does can reach the router or the queue."""
@@ -540,10 +596,12 @@ class ParallelCoordinator(Coordinator):
                         self._limit = INF
                         self._apply_main_events(before)
                         continue
-                until = min(main_next, bound)
+                until = min(main_next, bound)  # no call is routed before this
+                until = INF if until >= INF else until + self.frontend_latency_ns
+                self._limit = INF
                 self._advance(until)
-                horizon, self._limit = until, INF
-                self._apply_main_events(until + 1)  # the instant `until` itself, now that the engines are there
+                self._replay(until)
+                horizon = until
                 continue
             until = INF if main_next >= INF and bound >= INF else horizon + WINDOW_NS
             self._limit = min(until, bound)
