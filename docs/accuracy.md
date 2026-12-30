@@ -1652,15 +1652,16 @@ calls, but three get about 1,000 each where the average is 191.
 **The default router by sessions per prompt (simulated, 2026-12-31).** 1,024 GPUs as above, 3,200 sessions, three router seeds each (they only draw between equally good engines). "Rule" is the share of calls routed while
 the imbalance rule held (one engine more than 64 calls and 1.5 times above the emptiest: the prefix is ignored and the emptiest engine taken).
 
-| Prompts | Sessions per prompt | TTFT mean, ms (three seeds) | Prefix hits | Rule | When it held |
-| --- | --- | --- | --- | --- | --- |
-| 64 | 50 | 543, 543, 543 | 95.1% | 0% | never; 64 of the 256 engines used |
-| 32 | 100 | 898, 1,131, 1,011 | 88.5-90.7% | 6.5-10.5% | from 90 s, for 3 minutes or more |
-| 16 | 200 | 961, 1,048, 1,098 | 87.8-89.3% | 12.1-16.5% | from 30 s, for about 3 minutes |
-| 8 | 400 | 1,063, 1,062, 988 | 89.3-90.5% | 12.1-16.8% | from 30 s, for 3.5 minutes |
-| 4 | 800 | 600, 551, 659 | 93.3-94.2% | 2.2-3.9% | mostly the first minute |
-| 2 | 1,600 | 756, 756, 757 | 94.2% | 1.5% | the first minute only |
+| Prompts | Sessions per prompt | TTFT mean, ms (three seeds) | Prefix hits | Rule | When it held | kv-aware, TTFT mean, ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| 64 | 50 | 543, 543, 543 | 95.1% | 0% | never; 64 of the 256 engines used | 402 |
+| 32 | 100 | 898, 1,131, 1,011 | 88.5-90.7% | 6.5-10.5% | from 90 s, for 3 minutes or more | 405 |
+| 16 | 200 | 961, 1,048, 1,098 | 87.8-89.3% | 12.1-16.5% | from 30 s, for about 3 minutes | 409 |
+| 8 | 400 | 1,063, 1,062, 988 | 89.3-90.5% | 12.1-16.8% | from 30 s, for 3.5 minutes | 414 |
+| 4 | 800 | 600, 551, 659 | 93.3-94.2% | 2.2-3.9% | mostly the first minute | 421 |
+| 2 | 1,600 | 756, 756, 757 | 94.2% | 1.5% | the first minute only | 426 |
 
+- **kv-aware hardly changes:** 402 to 426 ms (one seed), p99 1,353 to 1,705 ms, hits 94.5 to 94.7%, over a range in which the default's mean goes from 543 to 1,131.
 - **At this size the default is worst in the middle,** at 100 to 400 sessions per prompt. With 50 no engine gets busy enough for the rule. With 800 or more it holds at once, while sessions are short: it spreads them over all engines,
   and they stay there. In between it holds for minutes in the busy part of the run and sends long sessions away from their prefix. That the rule causes the slow calls is read from the counts, not tested by changing it.
 - **Sessions per prompt alone do not decide it.** At 4,096 GPUs (1,024 engines) 16 prompts, again 800 sessions each, give 1,117 ms: the rule held for 18.7% of the calls, over the first 4 minutes, and hits fell to 86.9%.
