@@ -106,7 +106,7 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    found for it also makes ordinary runs with 16 workers 1.7-2.3x faster at 512 GPUs, 1.4x at 1,024 and no faster at 16,384 (docs/accuracy.md section 7).
    [x] With shared system prompts the routers' lookups held the workers up (2026-12-30): the default router is now 2.1x faster at 1,024 GPUs and 3.3x at 4,096,
    kv-aware 1.2x at 4,096, same results. [x] kv-aware stopped the workers at every call; they now run ahead by the API server's 1.5 ms (same results,
-   [ ] speed being measured). [ ] Measure 16,384 GPUs again (queued).
+   1.6x faster than before at 4,096 GPUs with the lookups; 16,384 GPUs in 83 minutes). [ ] The two 16,384-GPU runs with 1,024 prompts again, for the speed (running).
    Left out: `--pd-contention`, client timeouts and cancelled calls, shared CXL pools.
 2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but augur and BLIS rank
    the routers differently at 64 and 1,024 engines. Settling which router is best needs more GPUs (rented).
@@ -127,7 +127,7 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    beats the default in every case. Open: augur is 1-11% too fast in the real runs;
    why the default does better with 800 sessions per prompt (16,384 GPUs) than with 200 (4,096). The router tables used API-server times from
    before their correction, so they are run again: [x] 1,024 and [x] 4,096 GPUs (2026-12-30: kv-aware's mean TTFT 26% lower with 50 sessions per
-   prompt at both sizes); [ ] 16,384 GPUs, one of four runs done.
+   prompt at both sizes); [x] 16,384 GPUs (2026-12-31: 27% lower). [ ] 800 against 200 sessions per prompt: runs at 1,024 GPUs with 2 to 64 prompts are queued.
 7. **The shared-prompt price: closed as a known limit (2026-12-29).** The saving is too large beside prefill chunks and too small for large batches of unequal context; the two mostly cancel. Both causes are measured,
    five corrections failed on real runs under rules fixed first, and the price stays (docs/accuracy.md section 11; branch `shared-kv-corrections`). The shipped price is 2.9% off in latency over 26 blind workloads.
 8. [ ] **Sharing and decode measurements for the other profiles:** `augur.profile`'s stages shared and decode exist for both RTX 4060 Ti profiles, whole decode steps (`augur.profile_step`)

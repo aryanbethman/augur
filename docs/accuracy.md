@@ -1060,8 +1060,8 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
 | 256 engines (1,024 GPUs), cache-aware, 64 shared prompts, before / after | - | - | - | 218 / 158 s |
 | 4,096 engines (16,384 GPUs), cache-aware, 1,024 shared prompts, before / after | - | - | - | 2,350 / 2,511 s |
 
-  The gain shrinks with size and is gone at 16,384 GPUs. What limits the workers there was not measured; the likely reason is that
-  among 51,200 sessions some call can always finish soon.
+  The gain shrinks with size and is gone at 16,384 GPUs. In a later run of that size neither side was busy (main process about 40% of a core, workers 14 to 25% each),
+  so they wait for each other; the likely reason is that among 51,200 sessions some call can always finish soon.
 
   One run each on a quiet host, the two one-process runs side by side. The request CSVs of each row are the same bytes, except the last row's: its
   "before" ran with older API-server times (section 11, router tables). Also compared, one process against 2 to 6
@@ -1086,7 +1086,14 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   sharing-aware and least-loaded the workers now run that far past the next arrival, report each load change with its time, and the main process replays
   landings, load changes and arrivals in time order. One stop then serves every arrival in 1.5 ms. One process against 2 to 6 workers: 440 random small configurations identical
   (80 of them prefill/decode; vLLM 0.33 and 0.36; front end delays of 0 to 60 ms; 46,630 calls, 1,077,222 steps). They first found an error in this change, before it was committed: a call
-  sent by a session within the window saw loads from the window's end (`tests/test_parallel.py` has the case). The speed is being measured.
+  sent by a session within the window saw loads from the window's end (`tests/test_parallel.py` has the case).
+  The same summaries as the old code in the first two rows; the third has no old run with the same API-server times. "Router lookups" is the change above, and ran beside another simulation.
+
+| kv-aware, 64 shared prompts, 16 workers, one run each | Before | Router lookups | And running ahead |
+| --- | --- | --- | --- |
+| 256 engines (1,024 GPUs) | 295 s | 299 s | 274 s |
+| 1,024 engines (4,096 GPUs) | 1,803 s | 1,451 s | 1,148 s |
+| 4,096 engines (16,384 GPUs) | - | - | 4,987 s |
 - **The check for steps shorter than the workers rely on was too strict:** it stopped a prefill/decode run with KV offload at a step of 96 ns that only waited for KV. Such steps give no token and are now left out.
 - **Two errors of the one-process loop found that way (2026-12-30).** After a step that computed nothing but preempted a request,
   left KV stores to submit or reported a transfer, vLLM's loop sleeps 1 ms and steps again. augur took that step at the next event of any engine. It now
@@ -1590,8 +1597,7 @@ A single round-robin run says little about TTFT here. Every real latency lies ab
 augur's whole range, so augur being too fast is not chance.
 
 **Which API-server times these tables use (2026-12-30).** The first versions of the next three tables ran with 3.4 ms + 3.0 us per prompt token, from before
-the correction to 1.5 ms + 0.23 us. The tables at 1,024 and 4,096 GPUs below are new runs with the current times. The one at 16,384 is still the old one: its first row is
-555 ms with the current times, not 602; the other three are running again. The engine counts under the tables come from the old runs.
+the correction to 1.5 ms + 0.23 us. All three tables below are new runs with the current times. The engine counts under the first two come from the old runs.
 
 **Routers with shared prompts at 1,024 GPUs (simulated, one run each).** Llama-3.1-70B on 4 H100s per engine, 256 engines, 3,200 SWE-bench sessions (48,960 calls), an 8,192-token system
 prompt per group of sessions. 99.7% of the steps lie beyond the H100 profile, which has no shared-KV price either: read the order, not the milliseconds.
@@ -1625,19 +1631,19 @@ calls, but three get about 1,000 each where the average is 191.
 - **Engines used by the default** (the two old runs repeated with their calls written out, same steps and TTFT): with 256 prompts 256 of the 1,024, one per prompt, and 768 stand idle.
   With 64 prompts all 1,024 get calls, one of them 1,246 where the average is 191 and the next has 317.
 
-**The same at 16,384 GPUs (simulated, one run each, 2026-12-30).** 4,096 engines, 51,200 sessions (783,360 calls), the same load per engine. 1,024 prompts are 50 sessions each, 64 prompts 800.
+**The same at 16,384 GPUs (simulated, one run each, 2026-12-31).** 4,096 engines, 51,200 sessions (783,360 calls), the same load per engine. 1,024 prompts are 50 sessions each, 64 prompts 800.
 99.7 to 99.9% of the steps lie beyond the H100 profile.
 
 | System prompts, router | TTFT mean / p50 / p99, ms | TPOT, ms | Prefix hits | Engine steps | Last call done after |
 | --- | --- | --- | --- | --- | --- |
-| 1,024, default | 602 / 437 / 2,383 | 88 | 95.1% | 6.24 million | 561 s |
-| 1,024, kv-aware | 444 / 329 / 1,421 | 56 | 94.6% | 26.40 million | 488 s |
-| 64, default | 767 / 346 / 6,351 | 60 | 92.0% | 24.47 million | 562 s |
-| 64, kv-aware | 460 / 333 / 1,650 | 56 | 94.5% | 26.06 million | 487 s |
+| 1,024, default | 555 / 392 / 2,291 | 88 | 95.1% | 6.22 million | 561 s |
+| 1,024, kv-aware | 405 / 286 / 1,382 | 56 | 94.6% | 26.36 million | 487 s |
+| 64, default | 738 / 299 / 6,628 | 60 | 91.5% | 24.15 million | 567 s |
+| 64, kv-aware | 421 / 289 / 1,597 | 56 | 94.5% | 26.04 million | 481 s |
 
-- **kv-aware is again best:** 444 and 460 ms, as in the old runs at the smaller sizes (441 to 461).
-- **With 50 sessions per prompt the gap was the same at every size with the old times:** kv-aware's mean TTFT 25 to 26% lower. With the current times it is 26% at 1,024 and at 4,096 GPUs; 16,384 is running.
-- **With 64 prompts the gap is 40%, against 67% at 4,096 GPUs (old times in both; 69% there now), and it is in the tail:** the medians are 4% apart, the p99 is 3.8 times kv-aware's. So the default does not simply get worse with more
+- **kv-aware is again best:** 405 and 421 ms; 402 to 421 at the smaller sizes.
+- **With 50 sessions per prompt the gap is the same at every size:** kv-aware's mean TTFT is 26% lower at 1,024 and 4,096 GPUs and 27% at 16,384.
+- **With 64 prompts the gap is 43%, against 69% at 4,096 GPUs, and it is in the tail:** the medians are 3% apart, the default's p99 is 4.1 times kv-aware's. So the default does not simply get worse with more
   sessions per prompt: 800 do better than 200. Why is not known: engines were not counted at this size, and each case ran once.
 
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
