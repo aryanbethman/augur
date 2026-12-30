@@ -14,8 +14,8 @@ Why the order is the same. Engines meet only through the router and through sess
 * A completion at time t makes the router's release at t + delivery and a session's next call at
   t + delivery + tool wait. So once every completion before H is known, nothing unknown can reach the router or the
   queue before H + delivery: that is how far main may run ahead of the workers. Better, a call cannot finish before
-  its engine's next landing plus one step per further token it still needs (each step lasts at least the step CPU
-  time and gives at most 1 + speculated tokens). Workers report the earliest such time plus the tool wait of the
+  its engine's next landing plus one step per further token it still needs (each step lasts at least the time
+  ``set_gpu_floor`` gives, a synchronous one the step CPU time on top, and gives at most 1 + speculated tokens). Workers report the earliest such time plus the tool wait of the
   call's successor (``_Shard.bound``), and main may run to that plus delivery.
 * ``Router.needs`` says what a placement reads. "none": nothing from the engines (round-robin, hashes, ...), so
   main routes a whole window at once. "completions": in-flight counts, which are exact inside that window.
@@ -33,6 +33,7 @@ done, those at it are not (arrivals come first within an instant).
 
 from __future__ import annotations
 
+import copy
 import gc
 import heapq
 import itertools
@@ -43,18 +44,41 @@ from array import array
 from types import SimpleNamespace
 from collections import defaultdict
 
-from augur.sim.coordinator import ARRIVAL, Coordinator, _Event, install_step_log_clock
+from augur.cost import SeqWork, StepShape
+from augur.sim.coordinator import ARRIVAL, STEP_DONE, Coordinator, _Event, install_step_log_clock
 from augur.trace.metrics import CallRecord, pack_times
 
 INF = 1 << 62
 WINDOW_NS = 1_000_000_000  # without sessions or in-flight counts to wait for, how much arrival time main ships at once
 
 
-def step_floor(eng, tokens: int, done: int = 0) -> int:
-    """Least virtual time `tokens` more output tokens take on `eng`, less `done` steps already counted (the landing in
-    flight). A step gives at most 1 + speculated tokens; a synchronous one lasts at least its CPU time, an async one is
-    priced by the GPU alone, so it has no floor."""
-    return max(0, -(-tokens // (1 + eng.ctx.spec_k)) - done) * (0 if eng.async_sched else eng.ctx.cpu_fixed_ns)
+def set_gpu_floor(engines) -> None:
+    """Give each engine's ctx ``gpu_floor_ns``: less than the GPU time of any step it can take, half the cost model's price of the
+    smallest ones. ``_Shard._log_step`` checks every step against it, so a wrong one stops the run. DP ranks have none (their
+    rounds are priced together). Called by: _serve, RemoteEngine."""
+    floors: dict[int, int] = {}
+    for e in engines:
+        ctx, key = e.ctx, id(e.ctx.cost)
+        if e.spec.data_parallel_size > 1:
+            ctx.gpu_floor_ns = 0
+            continue
+        if key not in floors:
+            cost = copy.deepcopy(ctx.cost)  # these are no steps of the run
+            floors[key] = min(cost.step_ns(StepShape(seqs=(SeqWork(1, before, decode),)))
+                              for before, decode in ((1, True), (1024, True), (0, False), (1024, False)))
+        scale = getattr(ctx, "step_time_scale", 1.0) * min([1.0, *(getattr(ctx, "class_scales", None) or {}).values()])
+        ctx.gpu_floor_ns = int(floors[key] * scale / 2)
+
+
+def step_floor(eng, tokens: int, done: int = 0, start: bool = False) -> int:
+    """Least virtual time until `tokens` more output tokens have landed on `eng`, less `done` steps already counted (the
+    landing in flight). A step gives at most 1 + speculated tokens and lasts at least ``gpu_floor_ns``, a synchronous one its CPU
+    time on top. With `start`, until the step that gives the last one starts: an async engine schedules ahead of its
+    landings, so then it has no floor."""
+    if start and eng.async_sched:
+        return 0
+    return (max(0, -(-tokens // (1 + eng.ctx.spec_k)) - done)
+            * (eng.ctx.gpu_floor_ns + (0 if eng.async_sched else eng.ctx.cpu_fixed_ns)))
 
 
 def _least_toks(call) -> int:
@@ -64,12 +88,14 @@ def _least_toks(call) -> int:
 
 def unsupported(a) -> str | None:
     """Why this configuration cannot use --workers > 1, or None. Called by: cli.main."""
-    # shortcut: PD engines meet outside the router. A prefill's last landing hands the call to a decode engine at the
-    # same instant, and the decode engine's pull ending frees the prefill engine's blocks (deliver_sending), so
-    # workers would have to meet at every landing and pass pull completions through main. Running ahead by the minimum
-    # KV transfer time only covers the second direction (tens of microseconds against ms steps); lift by redesign.
     if a.prefill_engines or a.decode_engines:
-        return "--workers > 1 does not support prefill/decode engines yet"
+        # shortcut: a give-up can fall between the two halves of a call, on engines of two processes, and pulls that share a
+        # link end when the others let them, not at a time known when they start. No latency: a pull could end as it starts.
+        for used, what in ((a.request_timeout_s, "--request-timeout-s"), (a.pd_contention != "none", "--pd-contention"),
+                           (a.pd_link_latency_ns <= 0, "--pd-link-latency-ns 0"),
+                           (a.kv_tier_shared_by > 1, "--kv-tier-shared-by")):
+            if used:
+                return f"--workers > 1 does not support prefill/decode engines with {what}"
     # shortcut: the fabric and the replayed logs are shared state across engines (and ASTRA-Sim is a process of its own).
     if a.contention == "on" or a.replay_durations or a.replay_arrivals or a.cost == "llmservingsim" or a.lss_loop_compat:
         return "--workers > 1 does not support --contention on, replay, --cost llmservingsim or --lss-loop-compat"
@@ -86,6 +112,10 @@ class RemoteEngine:
         self.vllm_config, self.async_sched, self.block_hasher = first.vllm_config, first.async_sched, first.block_hasher
         self.ctx = SimpleNamespace(cost=first.ctx.cost, offload=None, output_ids={}, recorded=set())
         self.ctx.spec_k, self.ctx.cpu_fixed_ns = getattr(first.ctx, "spec_k", 0), getattr(first.ctx, "cpu_fixed_ns", 0)
+        self.ctx.step_time_scale, self.ctx.class_scales = first.ctx.step_time_scale, first.ctx.class_scales
+        if not hasattr(first.ctx, "gpu_floor_ns"):
+            set_gpu_floor([first])
+        self.ctx.gpu_floor_ns = first.ctx.gpu_floor_ns
         self.busy, self.idle_since, self.admitting = False, None, 0
         self.steps, self.sched_cpu_s, self.step_log = 0, 0.0, None
 
@@ -153,7 +183,7 @@ class _Shard(Coordinator):
             elif ev.kind == "wadmit":
                 eng, call = ev.payload
                 if finish or call.call_id in self.w:
-                    best = min(best, ev.t + step_floor(eng, _least_toks(call), finish) + (0 if finish else self.w[call.call_id][0]))
+                    best = min(best, ev.t + step_floor(eng, _least_toks(call), finish, start=finish) + (0 if finish else self.w[call.call_id][0]))
         for cid, (w, eng) in calls.items():
             rec = self._records.get(cid)
             if rec is not None:  # a call not yet in its engine is counted above
@@ -161,18 +191,36 @@ class _Shard(Coordinator):
                 at = land.get(eng.engine_id)
                 if finish:  # an async engine may start a step before the one in flight lands
                     at = at if not eng.async_sched else None
-                    best = min(best, (at if at is not None else until) + step_floor(eng, left, 1 + (at is not None)))
+                    best = min(best, (at if at is not None else until) + step_floor(eng, left, 1 + (at is not None), start=True))
                 else:
                     best = min(best, (at + step_floor(eng, left, 1) if at is not None else until + step_floor(eng, left)) + w)
         return best
 
     def _push(self, t, prio, kind, payload) -> None:
-        if kind in ("step_done", "dpa_done"):
+        if prio == STEP_DONE:
             self._pushed_at[payload[0].engine_id, t] = self.now
         super()._push(t, prio, kind, payload)
 
+    def _log_step(self, eng, start, ns, sh) -> None:
+        floor = eng.ctx.gpu_floor_ns + (0 if eng.async_sched else eng.ctx.cpu_fixed_ns)
+        if sh is not None and ns < floor:
+            raise RuntimeError(f"a step of {ns} ns is shorter than the {floor} ns the workers rely on: run with --workers 1")
+        super()._log_step(eng, start, ns, sh)
+
+    def handle(self, msg) -> tuple:
+        """Main's request to advance, and the answer to it. Called by: _serve."""
+        _, until, admits, needs = msg
+        for t, eid, call, w in admits:
+            self.ship(t, self.by_id[eid], call, w)
+        self._drain(None if until >= INF else until)
+        landings, self.landings = self.landings, []
+        loads = needs in ("engines", "load")
+        return (landings, {e.engine_id: type(e).load(e) + self.queued[e.engine_id] for e in self.engines}  # not main's patched load
+                if loads else None, self._q[0].t if self._q else INF, self.bound(until),
+                self.bound(until, True) if needs == "load" else INF)
+
     def ship(self, t: int, eng, call, w) -> None:
-        """A call main routed here, reaching its engine at ``t``. Called by: _serve."""
+        """A call main routed here, reaching its engine at ``t``. Called by: handle."""
         self.queued[eng.engine_id] += 1
         if w is not None:
             self.w[call.call_id] = (w, eng)
@@ -232,27 +280,22 @@ class _Shard(Coordinator):
                            rec.token_times if cut else pack_times(rec.token_times), aborted))
         del self._calls[call_id], self._records[call_id], self._call_engine[call_id]
         self._ended(call_id)
-        eng.ctx.output_ids.pop(call_id, None)
-        eng.ctx.recorded.discard(call_id)
+        rid = self._engine_request_id(call_id, eng)
+        eng.ctx.output_ids.pop(rid, None)
+        eng.ctx.recorded.discard(rid)
 
 
-def _serve(conn, build, ids, delivery_ns: int, kv: bool, front_ns: int) -> None:
+def _serve(conn, build, ids, make_shard) -> None:
+    """A worker process: builds its engines and answers main until "fin". Called by: start_workers."""
     try:
         engines = build(ids)
-        shard = _Shard(engines, delivery_ns, kv, front_ns)
+        set_gpu_floor(engines)
+        shard = make_shard(engines)
         install_step_log_clock(shard)
         while True:
             msg = conn.recv()
-            if msg[0] == "adv":
-                _, until, admits, needs = msg
-                for t, eid, call, w in admits:
-                    shard.ship(t, shard.by_id[eid], call, w)
-                shard._drain(None if until >= INF else until)
-                landings, shard.landings = shard.landings, []
-                loads = needs in ("engines", "load")
-                conn.send((landings, {e.engine_id: type(e).load(e) + shard.queued[e.engine_id] for e in engines}  # not main's patched load
-                           if loads else None, shard._q[0].t if shard._q else INF, shard.bound(until),
-                           shard.bound(until, True) if needs == "load" else INF))
+            if msg[0] != "fin":
+                conn.send(shard.handle(msg))
                 continue
             for e in engines:
                 log = getattr(e.core.scheduler, "_log", None)
@@ -269,6 +312,55 @@ def _serve(conn, build, ids, delivery_ns: int, kv: bool, front_ns: int) -> None:
             conn.send(("err", e))
         except Exception:
             conn.send(("err", RuntimeError(traceback.format_exc())))
+
+
+def start_workers(coord, shares, make_shard) -> None:
+    """Fork a worker per list of engine ids in ``shares``. Called by: ParallelCoordinator, PDCoordinator."""
+    ctx = mp.get_context("fork")
+    coord._beyond0 = {id(e.ctx.cost): getattr(e.ctx.cost, "steps_beyond_profile", 0) for e in coord._engine_by_id.values()}
+    coord._conns, coord._procs = [], []
+    gc.freeze()  # the workers share the built engines copy-on-write
+    for ids in shares:
+        parent, child = ctx.Pipe()
+        p = ctx.Process(target=_serve, args=(child, coord._build, ids, make_shard), daemon=True)
+        p.start()
+        child.close()
+        coord._conns.append(parent)
+        coord._procs.append(p)
+
+
+def stop_workers(coord, collect: bool) -> list:
+    """End the workers and, with ``collect``, take their engines' counts into main's stand-ins. Returns each worker's
+    (DP rounds, dummy forwards). Called by: ParallelCoordinator, PDCoordinator."""
+    dps = []
+    if collect:
+        for conn in coord._conns:
+            conn.send(("fin",))
+        by_id = coord._engine_by_id
+        for conn in coord._conns:
+            *rows, extra, dp = receive(conn)
+            dps.append(dp)
+            for eid, steps, cpu, log, jobs in rows:
+                e = by_id[eid]
+                e.steps, e.sched_cpu_s = steps, cpu
+                if log is not None:
+                    e.step_log = log
+                if jobs is not None:
+                    e.ctx.offload = SimpleNamespace(job_ns=jobs)
+            for eid, n in extra:  # each worker counts from the value it inherited
+                cost = by_id[eid].ctx.cost
+                cost.steps_beyond_profile += n - coord._beyond0[id(cost)]
+    for p in coord._procs:
+        p.join(5) if collect else p.terminate()
+    return dps
+
+
+def receive(conn):
+    """A worker's next message; raises what went wrong in it. Called by: stop_workers and the coordinators."""
+    msg = conn.recv()
+    if isinstance(msg, tuple) and msg and msg[0] == "err":
+        raise msg[1]
+    return msg
 
 
 class ParallelCoordinator(Coordinator):
@@ -320,7 +412,7 @@ class ParallelCoordinator(Coordinator):
 
     def _note_unsent(self, eng, call, t) -> None:
         if self.needs == "load":
-            self._unsent_fin = min(self._unsent_fin, t + step_floor(eng, _least_toks(call), 1), self._abort_ns(call))
+            self._unsent_fin = min(self._unsent_fin, t + step_floor(eng, _least_toks(call), 1, start=True), self._abort_ns(call))
             self._limit = min(self._limit, self._unsent_fin + 1)  # arrivals up to that instant see this load
 
     def _abort_ns(self, call) -> int:
@@ -395,7 +487,7 @@ class ParallelCoordinator(Coordinator):
         self._pend_b = INF
         landings = []
         for i, conn in enumerate(self._conns):
-            lands, loads, self._next_event[i], self._wb[i], self._fin[i] = self._recv(conn)
+            lands, loads, self._next_event[i], self._wb[i], self._fin[i] = receive(conn)
             landings += lands
             if loads:
                 self._load.update(loads)
@@ -416,13 +508,6 @@ class ParallelCoordinator(Coordinator):
         """Before this, nothing a call still out there does can reach the router or the queue."""
         b = min(min(self._wb), self._unsent_b, self._pend_b)
         return INF if b >= INF else b + self.delivery_latency_ns
-
-    @staticmethod
-    def _recv(conn):
-        msg = conn.recv()
-        if isinstance(msg, tuple) and msg and msg[0] == "err":
-            raise msg[1]
-        return msg
 
     def _loop(self) -> None:
         delivery = self.delivery_latency_ns
@@ -469,45 +554,18 @@ class ParallelCoordinator(Coordinator):
             horizon = until
 
     def _start(self) -> None:
-        ctx = mp.get_context("fork")
         kv = hasattr(self.router, "first_token")
-        self._conns, self._procs = [], []
-        gc.freeze()  # the workers share the built engines copy-on-write
-        for i in range(self.workers):
-            mine = [e.engine_id for e in self.engines if self._owner[e.engine_id] == i]
-            parent, child = ctx.Pipe()
-            p = ctx.Process(target=_serve, args=(child, self._build, mine, self.delivery_latency_ns, kv, self.frontend_latency_ns), daemon=True)
-            p.start()
-            child.close()
-            self._conns.append(parent)
-            self._procs.append(p)
+        delivery, front = self.delivery_latency_ns, self.frontend_latency_ns
+        start_workers(self, [[e.engine_id for e in self.engines if self._owner[e.engine_id] == i] for i in range(self.workers)],
+                      lambda engines: _Shard(engines, delivery, kv, front))
 
     def _stop(self, collect: bool) -> None:
-        for conn in self._conns:
-            if collect:
-                conn.send(("fin",))
-        if collect:
-            by_id = {e.engine_id: e for e in self.engines}
-            for conn in self._conns:
-                *rows, extra, dp = self._recv(conn)
-                for eid, steps, cpu, log, jobs in rows:
-                    e = by_id[eid]
-                    e.steps, e.sched_cpu_s = steps, cpu
-                    if log is not None:
-                        e.step_log = log
-                    if jobs is not None:
-                        e.ctx.offload = SimpleNamespace(job_ns=jobs)
-                if any(e.spec.data_parallel_size > 1 for e in self.engines):  # a DP group is in one worker
-                    self.dp_rounds, self.dp_dummy_forwards = dp
-                for eid, n in extra:  # each worker counts from the value it inherited
-                    cost = by_id[eid].ctx.cost
-                    cost.steps_beyond_profile += n - self._beyond0[id(cost)]
-        for p in self._procs:
-            p.join(5) if collect else p.terminate()
+        extra = stop_workers(self, collect)
+        if collect and any(e.spec.data_parallel_size > 1 for e in self.engines):  # a DP group is in one worker
+            self.dp_rounds, self.dp_dummy_forwards = extra[-1]
 
     def run(self):
         t0 = time.perf_counter()
-        self._beyond0 = {id(e.ctx.cost): getattr(e.ctx.cost, "steps_beyond_profile", 0) for e in self.engines}
         self._start()
         try:
             self._pull_entry()

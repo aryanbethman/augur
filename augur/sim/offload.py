@@ -158,6 +158,11 @@ class SimOffloadWorker:
                 finished_recving.add(t.req_id)
         return finished_recving, out
 
+    @property
+    def stores_left(self) -> bool:
+        """Stores wait for the engine's next step. Called by: Coordinator._sleep_after_empty_step."""
+        return bool(self._deferred_stores)
+
     def engine_finished(self, request_ids) -> None:
         return None
 

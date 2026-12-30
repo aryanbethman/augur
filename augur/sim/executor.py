@@ -410,7 +410,7 @@ class SimWorker:
         proposing: list[tuple[str, _ReqState]] = []  # token-faithful ngram: requests that emit this step
         self._structured_rows = []
         spec = self._scheduled_drafts = so.scheduled_spec_decode_tokens or {}
-        self._step += 1
+        self._step += bool(work)  # seeds acceptance draws; how often an idle engine is polled must not change them
         shared = shared_tokens([(rid, self.reqs[rid].blocks, before) for rid, before, n in work
                                 if n == 1 or (spec.get(rid) and n == 1 + len(spec[rid]))],
                                self.vllm_config.cache_config.block_size) if track else {}

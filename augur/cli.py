@@ -997,8 +997,12 @@ def main(argv: list[str] | None = None) -> int:
                                   pd_mode="decode-link")
     if a.workers > 1:  # the workers build the engines; main keeps stand-ins and one real engine's config
         from augur.sim.parallel import RemoteEngine
-        firsts = _build_engines(setups, of, a, topology, ids=[of.index(g) for g in range(len(setups))])
-        engines = [RemoteEngine(i, firsts[g]) for i, g in enumerate(of)]
+        # with prefill/decode, main runs the prefill engines itself and only the decode ones are elsewhere
+        here = a.prefill_engines or 0
+        first = {g: i for i, g in reversed(list(enumerate(of))) if i >= here}  # each group's first engine in a worker
+        real = _build_engines(setups, of, a, topology, ids=[*range(here), *first.values()])
+        firsts = dict(zip(first, real[here:]))
+        engines = real[:here] + [RemoteEngine(i, firsts[g]) for i, g in enumerate(of) if i >= here]
         build = functools.partial(_build_engines, setups, of, a, topology)
     else:
         engines = _build_engines(setups, of, a, topology)
@@ -1056,7 +1060,8 @@ def main(argv: list[str] | None = None) -> int:
         entry_router, decode_router = ReplayRouter.from_logs(replay_logs)
     if a.workers > 1:
         from augur.sim.parallel import ParallelCoordinator
-        make_coordinator = functools.partial(ParallelCoordinator, workers=a.workers, build=build)
+        from augur.sim.parallel_pd import PDCoordinator
+        make_coordinator = functools.partial(PDCoordinator if a.prefill_engines else ParallelCoordinator, workers=a.workers, build=build)
     else:
         make_coordinator = Coordinator
     coord = make_coordinator(engines, entry_router, workload,

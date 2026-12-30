@@ -1040,16 +1040,37 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   - Least-loaded stopped every worker at each arrival. Fixed on 2026-12-06 (below).
 - **Start-up:** the 33 s measured on 2026-11-25 did not reproduce. A one-call run at 1,024 GPUs takes 9 s, 5.4 s of it
   imports.
-- **Not yet supported:** prefill/decode engines, `--contention on`, replay and the LLMServingSim pricer are refused
-  with workers. KV offload, structured outputs and DP work with workers (tested against one process); a run has one
-  DP group, and it runs in one worker, so DP gains nothing from workers. Prefill/decode needs a redesign: a prefill's
-  last step hands its call to a decode engine at that instant, and the decode engine's pull ending frees the prefill
-  engine's blocks, so workers would meet at every handoff. Running ahead by the minimum KV transfer time covers only
-  the second direction, tens of microseconds against millisecond steps. What it could give (measured 2026-12-26 on one
-  process: the CPU time of the engine steps between two handoffs, dealt to workers): at 4 + 12 and 16 + 48 engines and
-  10 req/s per GPU there are 14-22 steps between handoffs, which bounds the speed-up at 2.6-2.8x with 4 workers,
-  3.7-4.0x with 8 and 4.8-5.8x with 16, with 150 us per meeting. Ordering the pulls' ends as well adds meetings, so a
-  real one would stay below that.
+- **Not supported with workers:** `--contention on`, replay and the LLMServingSim pricer. KV offload, structured outputs and
+  DP work (tested against one process); a run has one DP group, and it runs in one worker, so DP gains nothing.
+- **Prefill/decode engines with workers (2026-12-30).** Only the decode engines go to the workers: they take 92% of the CPU
+  time. The main process runs the prefill engines, both routers and the sessions, and meets the workers at each handover,
+  at the earliest step that can start a pull, and before a finished call can release another. Refused:
+  `--pd-contention`, `--request-timeout-s`, a trace with cancelled calls, `--kv-tier-shared-by`, a link without latency.
+- **A longer safe window (2026-12-30).** An asynchronous step used to have no lower bound on its length, so every call was taken to be
+  able to end at its engine's next landing. Workers now rely on half the cost model's price of its smallest step, and a
+  shorter step stops the run with an error. On prefill/decode this took the meetings of a 64-GPU run from
+  55,248 to 4,219.
+
+| 70B on 4 H100s per engine, SWE-bench, wall time | 1 process | 4 workers | 8 workers | 16 workers |
+| --- | --- | --- | --- | --- |
+| 8 prefill + 24 decode engines (128 GPUs) | 82 s | 43 s | 37 s | 34 s |
+| 32 prefill + 96 decode engines (512 GPUs) | 404 s | - | 171 s | 148 s |
+| 128 engines (512 GPUs), cache-aware, before / after the longer window | - | - | - | 96 / 57 s |
+| 128 engines (512 GPUs), least-loaded, before / after | - | - | - | 136 / 60 s |
+| 256 engines (1,024 GPUs), cache-aware, 64 shared prompts, before / after | - | - | - | 218 / 158 s |
+| 4,096 engines (16,384 GPUs), cache-aware, 1,024 shared prompts, before / after | - | - | - | 2,350 / 2,511 s |
+
+  The gain shrinks with size and is gone at 16,384 GPUs. What limits the workers there was not measured; the likely reason is that
+  among 51,200 sessions some call can always finish soon.
+
+  One run each on a quiet host, the two one-process runs side by side. The request CSVs of each row are the same bytes, except the last row's: its
+  "before" ran with older API-server times (section 11, router tables). Also compared, one process against 2 to 6
+  workers: 240 random small configurations (160 prefill/decode, 80 ordinary; vLLM 0.33 and 0.36; offload, speculation,
+  client caps, seven routers), 25,464 calls and 566,057 computed steps, all identical apart from the count of empty steps.
+- **Two errors of the one-process loop found that way (2026-12-30).** After a step that computed nothing but preempted a request,
+  left KV stores to submit or reported a transfer, vLLM's loop sleeps 1 ms and steps again. augur took that step at the next event of any engine. It now
+  sleeps too. And the draws for `--spec-accept-rate` were seeded with a step count that included empty steps. The eight recorded offload runs keep the same errors
+  (latency 3.00%), and every recorded run that replayed exactly still does.
 - **Since 2026-11-30:**
   - The main process no longer draws a prompt's filler ids: it ships a recipe (head, seed key, count), and the
     worker that receives it draws the same ids. It still draws them when the router reads the prompt
@@ -1546,6 +1567,10 @@ locked first; two repetitions, fresh servers per run, no failed call. Mean laten
 
 A single round-robin run says little about TTFT here. Every real latency lies above
 augur's whole range, so augur being too fast is not chance.
+
+**The API-server times behind the next three tables are old (found 2026-12-30).** They ran with 3.4 ms + 3.0 us per prompt token, before
+the correction to 1.5 ms + 0.23 us. With the current times the default router's mean TTFT is 543 ms, not 591, at 1,024 GPUs with
+64 prompts, and 555, not 602, at 16,384 with 1,024. The kv-aware rows shift too, by an amount not yet measured, so the percentages between routers may change. They are being run again.
 
 **Routers with shared prompts at 1,024 GPUs (simulated, one run each).** Llama-3.1-70B on 4 H100s per engine, 256 engines, 3,200 SWE-bench sessions (48,960 calls), an 8,192-token system
 prompt per group of sessions. 99.7% of the steps lie beyond the H100 profile, which has no shared-KV price either: read the order, not the milliseconds.

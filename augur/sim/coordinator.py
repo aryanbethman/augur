@@ -534,7 +534,7 @@ class Coordinator:
                     self._start_dp_round(retry - 1)
                 else:
                     for e in g:
-                        self._retry_after_preemption(e)
+                        self._sleep_after_empty_step(e)
             return
         for e in sorted(g, key=lambda e: -e.engine_id):
             if not e.busy and e.engine_id not in self._dp_pending:
@@ -692,7 +692,7 @@ class Coordinator:
                     # Nothing computed or reported, and no queued batch carries
                     # a report (vLLM's loop would spin until it is applied):
                     # wait for the next event.
-                    self._retry_after_preemption(eng)
+                    self._sleep_after_empty_step(eng)
                     return
                 progressed = False
                 continue
@@ -886,7 +886,7 @@ class Coordinator:
         elif self.dp_group:
             self._start_dp_round()
         for eng in self.engines:
-            if eng.busy or eng.spec.data_parallel_size > 1:
+            if eng.busy or eng.spec.data_parallel_size > 1 or self.now < eng.asleep_until:
                 continue
             sch = eng.core.scheduler
             if eng.async_sched:
@@ -931,7 +931,7 @@ class Coordinator:
                 # Nothing could be scheduled (e.g. KV cache full with nothing to preempt).
                 # Apply any outputs now; the engine waits for the next event.
                 self._on_step_done(_Event(self.now, STEP_DONE, 0, "step_done", (eng, outputs)))
-                self._retry_after_preemption(eng)
+                self._sleep_after_empty_step(eng)
                 continue
             self._log_step(eng, self.now, step_ns, eng.ctx.last_shape)
             eng.busy = True
@@ -976,12 +976,18 @@ class Coordinator:
             eng.wake_at = at
             self._push(at, ARRIVAL, "wake", eng)
 
-    def _retry_after_preemption(self, eng: SimEngine) -> None:
-        """The step computed nothing but preempted a request, whose blocks are free now: vLLM's loop sleeps 1 ms
-        (EngineCoreProc._process_engine_step) and schedules again. No event need follow otherwise.
+    def _sleep_after_empty_step(self, eng: SimEngine) -> None:
+        """The step computed nothing, but the next one may do something no event announces: this one preempted a request,
+        whose blocks are free now; or it left KV stores that the offload worker submits with the next step; or it reported
+        a transfer, whose room vLLM (0.36) gives to stores that waited for it. vLLM's loop sleeps 1 ms
+        (EngineCoreProc._process_engine_step), whatever happens meanwhile, and steps again.
         Called by: _start_steps, _step_async, _start_dp_round."""
-        if eng.ctx.last_preempted:
+        ctx, replay = eng.ctx, hasattr(eng.ctx.cost, "starts")  # a replay steps when the log says
+        more = not replay and ctx.offload is not None and (getattr(ctx.offload, "stores_left", False) or ctx.last_kv_report)
+        if ctx.last_preempted or more and eng.core.scheduler.has_requests():
             eng.wake_at = self.now + EMPTY_STEP_SLEEP_NS
+            if not replay:
+                eng.asleep_until = eng.wake_at
             self._push(eng.wake_at, ARRIVAL, "wake", eng)
 
     def _check_progress(self, eng: SimEngine, executed: bool) -> None:

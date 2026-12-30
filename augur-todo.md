@@ -38,7 +38,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [x] Many engines behind a router: least-loaded, round-robin and the vLLM Router's seven policies (real on two engines: round-robin, cache-aware, kv-aware; the others tests)
 - [x] Sharing-aware router, augur's own experiment (tests; gains little, kept as a tool)
 - [x] Mixed clusters with `--engine-group` (tests)
-- [x] Parallel workers with byte-identical output (tests)
+- [x] Parallel workers with byte-identical output, prefill/decode included (tests, and 240 random configurations)
 - [x] 32,768 GPUs on one host in 65 minutes (simulated; steps mostly beyond the H100 profile)
 
 **KV beyond the GPU, and CXL**
@@ -76,7 +76,7 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 - [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
 - Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
 
-Order of work from 2026-12-29: 1.
+The order of work agreed on 2026-12-29 is done.
 
 ## 1. Scale, speed and utility (no new hardware)
 
@@ -102,14 +102,10 @@ where the answer depends on token content and vLLM's own block ids (overlapping 
 speculation acceptance), on memory at scale, and on running a researcher's code unchanged. It will not win CPU per
 step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopted; docs/accuracy.md section 7).
 
-1. [ ] **Prefill/decode engines with workers.** Worth at most 3.7-4.0x with 8 workers (measured 2026-12-26,
-   docs/accuracy.md section 7), less once the pulls' ends are ordered too. Design: windows that end at the next instant a
-   prefill can hand a call over (known when its step starts) or an unpulled call can start its pull; the decode placement
-   and the pulls' ends go through main, a handover applied in the instant it happens, after that instant's steps have
-   started. It is the riskiest change left in the event loop: byte-identical output or nothing.
-   **Workers wait for each other** on session workloads: 16 workers keep 4 to 7 cores busy (70B on 16,384 GPUs), probably because a session's
-   next call may come right after an answer, which bounds how far a worker may run ahead. Finding a longer safe window is the
-   biggest speed-up left.
+1. [x] **Prefill/decode engines with workers** (2026-12-30): 2.4x faster with 16 workers at 128 GPUs, 2.7x at 512, same bytes. The longer safe window
+   found for it also makes ordinary runs with 16 workers 1.7-2.3x faster at 512 GPUs, 1.4x at 1,024 and no faster at 16,384 (docs/accuracy.md section 7).
+   [ ] Open: find what holds the workers up at 16,384 GPUs.
+   Left out: `--pd-contention`, client timeouts and cancelled calls, shared CXL pools.
 2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but augur and BLIS rank
    the routers differently at 64 and 1,024 engines. Settling which router is best needs more GPUs (rented).
 
@@ -127,7 +123,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
    prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024, 4,096 and 16,384 simulated GPUs kv-aware
    beats the default in every case (mean TTFT 25-26% lower with 50 sessions per prompt, done 2026-12-30). Open: augur is 1-11% too fast in the real runs;
-   why the default does better with 800 sessions per prompt (16,384 GPUs) than with 200 (4,096).
+   why the default does better with 800 sessions per prompt (16,384 GPUs) than with 200 (4,096). [ ] The router tables used API-server times from
+   before their correction (3.4 ms + 3.0 us per token): run them again (started 2026-12-30).
 7. **The shared-prompt price: closed as a known limit (2026-12-29).** The saving is too large beside prefill chunks and too small for large batches of unequal context; the two mostly cancel. Both causes are measured,
    five corrections failed on real runs under rules fixed first, and the price stays (docs/accuracy.md section 11; branch `shared-kv-corrections`). The shipped price is 2.9% off in latency over 26 blind workloads.
 8. [ ] **Sharing and decode measurements for the other profiles:** `augur.profile`'s stages shared and decode exist for both RTX 4060 Ti profiles, whole decode steps (`augur.profile_step`)

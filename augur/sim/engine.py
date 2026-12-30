@@ -253,6 +253,7 @@ class SimEngine:
         # and the wake-up already queued.
         self.idle_since: int | None = None
         self.wake_at: int | None = None
+        self.asleep_until = 0  # its loop sleeps after some empty steps (Coordinator._sleep_after_empty_step)
         self.step_log: list[tuple] | None = None  # (start_ns, dur_ns, total, prefill_tokens, n_decode, n_prefill)
 
     def block_hasher(self, token_ids) -> list:
