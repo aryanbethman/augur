@@ -1574,8 +1574,25 @@ calls, but three get about 1,000 each where the average is 191.
 | 64, kv-aware | 448 / 1,435 | 56 | 94.6% | 6.52 million | 484 s |
 
 - **kv-aware does not change with size:** 441 ms at 1,024 GPUs, 443 and 448 ms here.
-- **The default depends on sessions per prompt, not on the number of GPUs.** With 50 sessions per prompt it does as at 1,024 GPUs (591 and 597 ms). With 200 its mean TTFT is 3.0 times
+- **With 50 sessions per prompt the default does as at 1,024 GPUs** (591 and 597 ms). With 200 its mean TTFT is 3.0 times
   kv-aware's and its hit rate falls by 9 points. The likely reason is its imbalance rule (more than 64 calls in flight above the emptiest engine), which then sends calls away from their prefix.
+- **Engines used by the default** (both runs repeated with their calls written out, same steps and TTFT): with 256 prompts 256 of the 1,024, one per prompt, and 768 stand idle.
+  With 64 prompts all 1,024 get calls, one of them 1,246 where the average is 191 and the next has 317.
+
+**The same at 16,384 GPUs (simulated, one run each, 2026-12-30).** 4,096 engines, 51,200 sessions (783,360 calls), the same load per engine. 1,024 prompts are 50 sessions each, 64 prompts 800.
+99.7 to 99.9% of the steps lie beyond the H100 profile.
+
+| System prompts, router | TTFT mean / p50 / p99, ms | TPOT, ms | Prefix hits | Engine steps | Last call done after |
+| --- | --- | --- | --- | --- | --- |
+| 1,024, default | 602 / 437 / 2,383 | 88 | 95.1% | 6.24 million | 561 s |
+| 1,024, kv-aware | 444 / 329 / 1,421 | 56 | 94.6% | 26.40 million | 488 s |
+| 64, default | 767 / 346 / 6,351 | 60 | 92.0% | 24.47 million | 562 s |
+| 64, kv-aware | 460 / 333 / 1,650 | 56 | 94.5% | 26.06 million | 487 s |
+
+- **kv-aware is again best and nearly constant:** 441 to 460 ms over all three sizes.
+- **With 50 sessions per prompt the gap is the same at every size:** kv-aware's mean TTFT is 25 to 26% lower.
+- **With 64 prompts the gap is 40%, against 67% at 4,096 GPUs, and it is in the tail:** the medians are 4% apart, the p99 is 3.8 times kv-aware's. So the default does not simply get worse with more
+  sessions per prompt: 800 do better than 200. Why is not known: engines were not counted at this size, and each case ran once.
 
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
 nothing are priced within 0.4%. Steps with sharing are 5.9% too fast, steps with a chunk of 1,900 tokens or more 3.7%, all steps 4.7%. Measured on the kernel

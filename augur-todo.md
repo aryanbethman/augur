@@ -125,8 +125,9 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    a disconnect takes 0.3 ms, not 1.5; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
-   prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024 and 4,096 simulated GPUs kv-aware
-   beats the default in every case; 16,384 is running. Open: augur is 1-11% too fast in the real runs.
+   prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024, 4,096 and 16,384 simulated GPUs kv-aware
+   beats the default in every case (mean TTFT 25-26% lower with 50 sessions per prompt, done 2026-12-30). Open: augur is 1-11% too fast in the real runs;
+   why the default does better with 800 sessions per prompt (16,384 GPUs) than with 200 (4,096).
 7. **The shared-prompt price: closed as a known limit (2026-12-29).** The saving is too large beside prefill chunks and too small for large batches of unequal context; the two mostly cancel. Both causes are measured,
    five corrections failed on real runs under rules fixed first, and the price stays (docs/accuracy.md section 11; branch `shared-kv-corrections`). The shipped price is 2.9% off in latency over 26 blind workloads.
 8. [ ] **Sharing and decode measurements for the other profiles:** `augur.profile`'s stages shared and decode exist for both RTX 4060 Ti profiles, whole decode steps (`augur.profile_step`)
