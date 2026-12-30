@@ -1067,6 +1067,21 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   "before" ran with older API-server times (section 11, router tables). Also compared, one process against 2 to 6
   workers: 240 random small configurations (160 prefill/decode, 80 ordinary; vLLM 0.33 and 0.36; offload, speculation,
   client caps, seven routers), 25,464 calls and 566,057 computed steps, all identical apart from the count of empty steps.
+- **Two slow lookups in the routers (2026-12-30).** With shared system prompts the main process was the limit: one core busy, 16 workers at about 4% each. The
+  cache-aware policy compared a prompt with every engine that had seen its system prompt; prompts are now marked every 256 tokens, so that
+  mostly only the engines holding the session are compared. The kv-aware policy scored every engine for every call in a Python loop and hashed the whole prompt
+  again; now one index over all engines is walked once per call, costs are arrays, and hashing continues from the session's previous prompt (98% of the later prompts in this trace extend it).
+  Same choices as the old code: random comparisons in `tests/test_router.py` and `tests/test_kv_offload_multi.py`, the same summary (everything but the
+  timings) in the four runs below, and the same calls and steps in 160 random small configurations (vLLM 0.33 and 0.36, with and without prefill/decode; 16,575 calls, 416,895 steps).
+
+| 70B on 4 H100s per engine, SWE-bench, 16 workers, one run each | Before | After |
+| --- | --- | --- |
+| 256 engines (1,024 GPUs), cache-aware, 4 shared prompts | 410 s | 197 s |
+| 1,024 engines (4,096 GPUs), cache-aware, 64 shared prompts | 2,558 s | 765 s |
+| 256 engines, kv-aware, 64 shared prompts | 295 s | 299 s |
+| 1,024 engines, kv-aware, 64 shared prompts | 1,803 s | 1,451 s |
+
+  Another simulation, using about one core, ran beside most of these. kv-aware gains little because the workers still stop at every arrival.
 - **Two errors of the one-process loop found that way (2026-12-30).** After a step that computed nothing but preempted a request,
   left KV stores to submit or reported a transfer, vLLM's loop sleeps 1 ms and steps again. augur took that step at the next event of any engine. It now
   sleeps too. And the draws for `--spec-accept-rate` were seeded with a step count that included empty steps. The eight recorded offload runs keep the same errors

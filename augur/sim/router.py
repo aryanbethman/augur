@@ -217,14 +217,11 @@ class CacheAware(_Policy):
     def _best_match(self, key: bytes, engines) -> list[int]:
         """Positions of the engines whose tree matches the most of key; none if that is not above cache_threshold.
         An engine that matches m tokens was sent a prompt with the same start, so it is among the holders of key's
-        mark at every length up to m: from the longest length down, the first at which a holder really matches that
+        mark at every marked length up to m: from the longest length down, the first at which a holder really matches that
         much has all the best ones. Holders are never removed (evicted prompts, equal marks), hence the search."""
         n = len(key) // 8
-        if n == 0:
-            return []
         found: dict[int, int] = {}
-        length = 1 << n.bit_length() - 1
-        while length:
+        for length in reversed(_mark_lengths(n)):
             for i in self._holders.get(_mark(key, length), ()):
                 if i not in found:
                     found[i] = self.trees[engines[i].engine_id].match(key)
@@ -233,15 +230,12 @@ class CacheAware(_Policy):
                 return [i for i, m in found.items() if m == best] if best / n > self.cache_threshold else []
             if length / n <= self.cache_threshold:
                 return []  # whatever is left matches less than this
-            length //= 2
         return []
 
     def _note(self, key: bytes, position: int) -> None:
-        """The engine at this position holds key: file it under key's mark at every power of two."""
-        length, n = 1, len(key) // 8
-        while length <= n:
+        """The engine at this position holds key: file it under every mark of key."""
+        for length in _mark_lengths(len(key) // 8):
             self._holders.setdefault(_mark(key, length), set()).add(position)
-            length *= 2
 
     def _evict_due(self, now_ns: int) -> None:
         """The router evicts on a timer from its start. Passes that fell
@@ -338,6 +332,12 @@ class PrefixTree:
             else:
                 out.append(n)
         return out
+
+
+def _mark_lengths(n: int) -> list[int]:
+    """The lengths at which a prompt of n tokens is marked: powers of two up to 128, then every 256 tokens, so that the
+    engines holding a session are told from the many that hold only its system prompt. Called by: CacheAware."""
+    return [length for length in (1, 2, 4, 8, 16, 32, 64, 128) if length <= n] + list(range(256, n + 1, 256))
 
 
 def _mark(key: bytes, length: int) -> int:
@@ -469,37 +469,92 @@ class StickyLeastLoaded(_Policy):
 
 
 class KvIndex:
-    """Which KV blocks one engine holds, per tier, from vLLM's KV events:
-    BlockStored adds its block hashes to the tier named by its ``medium``
-    (None or GPU: the GPU), BlockRemoved takes them out, AllBlocksCleared
-    empties every tier. A hash is counted per announcement and gone when the
-    removals match, as vLLM's docs ask consumers to do for the repeated
-    announcements of the offload connector. Called by: KvAware."""
+    """Which engines hold each KV block, per tier, from vLLM's KV events: BlockStored adds its block hashes to the tier
+    named by its ``medium`` (None or GPU: the GPU), BlockRemoved takes them out, AllBlocksCleared empties every tier of
+    that engine. A hash is counted per announcement and gone when the last one is removed: vLLM can hold two copies of a
+    block, and a connector announces its own. One index for all engines, by block, so that a prompt is looked up once
+    and not once per engine. Called by: KvAware."""
 
     def __init__(self) -> None:
-        self.tiers: dict[str, Counter] = defaultdict(Counter)
+        # tier -> block hash -> its engines: ~id for one engine (nearly every block), a bit mask of ids for several
+        self.tiers: dict[str, dict] = defaultdict(dict)
+        self.copies: Counter = Counter()  # (tier, engine id, hash) -> announcements beyond the first
 
     @staticmethod
-    def _tier(medium) -> str:
+    def tier(medium) -> str:
         return "GPU" if medium is None else medium
 
-    def apply(self, events) -> None:
+    def apply(self, eid: int, events) -> None:
         from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
         for ev in events:
             if isinstance(ev, BlockStored):
-                self.tiers[self._tier(ev.medium)].update(ev.block_hashes)
+                tier = self.tier(ev.medium)
+                self._store(tier, self.tiers[tier], eid, ev.block_hashes)
             elif isinstance(ev, BlockRemoved):
-                held = self.tiers[self._tier(ev.medium)]
-                for h in ev.block_hashes:
-                    if held[h] > 1:
-                        held[h] -= 1
-                    else:
-                        held.pop(h, None)
+                tier = self.tier(ev.medium)
+                self._remove(tier, self.tiers[tier], eid, ev.block_hashes)
             elif isinstance(ev, AllBlocksCleared):
-                self.tiers.clear()
+                for k in [k for k in self.copies if k[1] == eid]:
+                    del self.copies[k]
+                for tier, held in self.tiers.items():
+                    self._remove(tier, held, eid, [h for h in held if self.holds(tier, eid, h)])
 
-    def count(self, medium: str) -> int:
-        return len(self.tiers.get(medium, ()))
+    def _store(self, tier: str, held: dict, eid: int, hashes) -> None:
+        for h in hashes:
+            v = held.get(h)
+            if v is None:
+                held[h] = ~eid
+            elif v == ~eid or v > 0 and v >> eid & 1:
+                self.copies[tier, eid, h] += 1
+            else:
+                held[h] = _mask(v) | 1 << eid
+
+    def _remove(self, tier: str, held: dict, eid: int, hashes) -> None:
+        for h in hashes:
+            v = held.get(h)
+            if v is None or not (v == ~eid or v > 0 and v >> eid & 1):
+                continue
+            k = (tier, eid, h)
+            if self.copies and k in self.copies:
+                self.copies[k] -= 1
+                if not self.copies[k]:
+                    del self.copies[k]
+            elif v < 0:
+                del held[h]
+            else:
+                v ^= 1 << eid
+                held[h] = v if v & (v - 1) else ~(v.bit_length() - 1)
+
+    def holds(self, tier: str, eid: int, h) -> bool:
+        return bool(_mask(self.tiers[tier].get(h)) >> eid & 1) if tier in self.tiers else False
+
+    def runs(self, hashes: list) -> list[tuple[int, int]]:
+        """How far each engine holds these blocks on its GPU from the first one on: (blocks, mask of the engines that
+        hold exactly so many in a row). Engines without the first block are left out."""
+        gpu, out = self.tiers["GPU"], []
+        alive = _mask(gpu.get(hashes[0])) if hashes else 0
+        for d, h in enumerate(hashes):
+            if not alive:
+                return out
+            v = gpu.get(h)
+            stay = 0 if v is None else alive & (v if v > 0 else 1 << ~v)
+            if stay != alive:
+                out.append((d, alive ^ stay))
+                alive = stay
+        if alive:
+            out.append((len(hashes), alive))
+        return out
+
+
+def _mask(held) -> int:
+    """The engines of a KvIndex entry as a bit mask. Called by: KvIndex, KvAware."""
+    return 0 if held is None else held if held > 0 else 1 << ~held
+
+
+def _ids(mask: int) -> np.ndarray:
+    """The ids in a bit mask of engines, lowest first. Called by: KvAware."""
+    raw = np.frombuffer(mask.to_bytes((mask.bit_length() + 7) // 8, "little"), np.uint8)
+    return np.flatnonzero(np.unpackbits(raw, bitorder="little"))
 
 
 # Fraction of a token the router credits for a block held in each tier (kv_aware.rs TransferCredits).
@@ -541,91 +596,117 @@ class KvAware(_Policy):
         super().__init__()
         self.rng = random.Random(seed)
         self.credits = dict(KV_CREDITS if credits is None else credits)
-        self.index: dict[int, KvIndex] = defaultdict(KvIndex)
-        self.active_prefill: dict[int, int] = defaultdict(int)
+        self.index = KvIndex()
+        self._hashed: dict[str, tuple] = {}  # session id -> what the block hasher keeps of its last prompt
         self._prefill_of: dict[str, tuple[int, int]] = {}  # call id -> (engine, its new prefill tokens still counted)
-        self._hashes: dict[str, list] = {}
         self.events_seen: dict[str, int] = defaultdict(int)  # BlockStored events by medium (diagnostic)
+        self._position: dict[int, int] = {}  # engine id -> its place among the engines
+        # by position: calls in flight, and the new prefill tokens of calls without a first token yet
+        self._flying = self._prefill = np.zeros(0, np.int64)
 
     def observe(self, engine_id: int, events) -> None:
         from vllm.distributed.kv_events import BlockStored
         for ev in events:
             if isinstance(ev, BlockStored):
-                self.events_seen[self.index[engine_id]._tier(ev.medium)] += len(ev.block_hashes)
-        self.index[engine_id].apply(events)
+                self.events_seen[self.index.tier(ev.medium)] += len(ev.block_hashes)
+        self.index.apply(engine_id, events)
+
+    def _count(self, eid: int, by: int) -> None:
+        super()._count(eid, by)
+        self._flying[self._position[eid]] += by
 
     def first_token(self, call, at_ns: int) -> None:
         held = self._prefill_of.get(call.call_id)
-        if held is not None and held[1]:
-            self.active_prefill[held[0]] -= held[1]
+        if held is not None:
+            self._prefill[self._position[held[0]]] -= held[1]
             self._prefill_of[call.call_id] = (held[0], 0)
 
-    def release(self, call, at_ns: int = 0) -> None:
-        super().release(call, at_ns)
-
     def _apply_releases(self, now_ns: int) -> None:
-        due = []
         while self._releases and self._releases[0][0] <= now_ns:
-            due.append(self._releases[0][2])
-            heapq.heappop(self._releases)
-        for cid in due:
+            cid = heapq.heappop(self._releases)[2]
             eid = self._engine_of.pop(cid, None)
             if eid is not None:
-                self.in_flight[eid] -= 1
+                self._count(eid, -1)
             held = self._prefill_of.pop(cid, None)
-            if held is not None and held[1]:
-                self.active_prefill[held[0]] -= held[1]
-            self._hashes.pop(cid, None)
+            if held is not None:
+                self._prefill[self._position[held[0]]] -= held[1]
 
-    def _block_hashes(self, call, engine) -> list:
-        h = self._hashes.get(call.call_id)
-        if h is None:
-            hasher = getattr(engine, "block_hasher", None)
-            h = self._hashes[call.call_id] = hasher(call.prompt_ids) if hasher is not None else []
-        return h
+    def _place(self, engines) -> None:
+        """Called by: choose, at the first call."""
+        if not self._position:
+            self._position = {e.engine_id: i for i, e in enumerate(engines)}
+            self._flying, self._prefill = np.zeros(len(engines), np.int64), np.zeros(len(engines), np.int64)
+            self._place_of = np.full(max(self._position) + 1, -1)
+            self._place_of[list(self._position)] = list(self._position.values())
+            self._block_sizes = {getattr(getattr(e, "spec", None), "block_size", 16) for e in engines}
+        elif len(engines) != len(self._position):
+            raise ValueError("kv-aware routing needs the same engines for every call")
 
     def _credited_tokens(self, eid: int, hashes: list, n: int, block_size: int) -> float:
-        held = self.index.get(eid)
-        if held is None or not hashes:
-            return 0.0
-        cap = max(n - 1, 0) // block_size
-        gpu = held.tiers.get("GPU", {})
+        """What one engine's blocks are worth to a prompt of n tokens. Called by: _new_tokens."""
+        holds, cap = self.index.holds, max(n - 1, 0) // block_size
         d = 0
-        while d < len(hashes) and d < cap and hashes[d] in gpu:
+        while d < len(hashes) and d < cap and holds("GPU", eid, hashes[d]):
             d += 1
         best = 0.0  # the slower tier whose own run past the GPU prefix is worth the most; runs are not joined across tiers
         for tier, credit in self.credits.items():
-            blocks = held.tiers.get(tier)
-            if tier == "GPU" or not blocks:
+            if tier == "GPU":
                 continue
             i = d
-            while i < len(hashes) and hashes[i] in blocks:
+            while i < len(hashes) and holds(tier, eid, hashes[i]):
                 i += 1
             best = max(best, (i - d) * credit)
-        credited = (d + best) * block_size
-        return min(credited, float(max(n - 1, 0)))
+        return min((d + best) * block_size, float(max(n - 1, 0)))
+
+    def _new_tokens(self, call, engines) -> np.ndarray:
+        """The prompt's tokens each engine would have to compute, by position. Called by: choose."""
+        n = len(call.prompt_ids)
+        new = np.full(len(engines), n, np.int64)
+        hasher = getattr(engines[0], "block_hasher", None)
+        hashes, kept = hasher(call.prompt_ids, self._hashed.get(call.session_id)) if hasher is not None else ([], None)
+        if call.session_id is not None and kept is not None:
+            self._hashed[call.session_id] = kept
+        if not hashes:
+            return new
+        if len(self._block_sizes) == 1 and not any(held for tier, held in self.index.tiers.items() if tier != "GPU"):
+            size = next(iter(self._block_sizes))
+            for blocks, mask in self.index.runs(hashes[:max(n - 1, 0) // size]):
+                ids = _ids(mask)
+                at = self._place_of[ids[ids < len(self._place_of)]]
+                new[at[at >= 0]] = n - blocks * size
+            return new
+        # blocks in slower tiers too: one by one, over the engines holding the first block somewhere
+        some = 0
+        for held in self.index.tiers.values():
+            some |= _mask(held.get(hashes[0]))
+        for eid in _ids(some).tolist() if some else ():
+            i = self._position.get(eid)
+            if i is not None:
+                size = getattr(getattr(engines[i], "spec", None), "block_size", 16)
+                new[i] = n - int(self._credited_tokens(eid, hashes, n, size))
+        return new
 
     def choose(self, call, engines, now_ns):
-        n = len(call.prompt_ids)
-        scored = []
-        for e in engines:
-            eid = e.engine_id
-            bs = getattr(getattr(e, "spec", None), "block_size", 16)
-            hashes = self._block_hashes(call, e)
-            new = max(0, n - int(self._credited_tokens(eid, hashes, n, bs)))
-            ptoken = new + self.active_prefill[eid]
-            batch = max(self.in_flight[eid], e.load())
-            scored.append((ptoken * (batch + 1), ptoken, batch, eid, new))
-        zero = [s for s in scored if s[0] == 0]
-        if zero:
-            least = min(s[1:3] for s in zero)
-            tied = [s for s in zero if s[1:3] == least]
-        else:
-            least = min(s[0] for s in scored)
-            tied = [s for s in scored if s[0] == least]
-        _, _, _, eid, new = self._pick_tied(tied)
-        self.active_prefill[eid] += new
-        self._prefill_of[call.call_id] = (eid, new)
+        self._place(engines)
+        new = self._new_tokens(call, engines)
+        ptoken = new + self._prefill
+        # An engine's batch is at least its calls in flight, which gives each cost a lower bound: the engine's own count
+        # of requests is asked for only where that bound can still win.
+        weight, floor = ptoken, ptoken * (self._flying + 1)
+        zero = ptoken == 0
+        if zero.any():  # engines without a cost go first, by batch
+            weight, floor = np.ones_like(ptoken), np.where(zero, self._flying + 1, np.iinfo(np.int64).max)
+        cost: dict[int, int] = {}
+        least = int(floor.min())
+        for _ in range(2):  # the lowest bound's true cost, then whatever could be as cheap
+            for i in np.flatnonzero(floor <= least).tolist():
+                if i not in cost:
+                    cost[i] = int(weight[i]) * (max(int(self._flying[i]), engines[i].load()) + 1)
+            least = min(cost.values())
+        pick = self._pick_tied(sorted(i for i, c in cost.items() if c == least))
+        self._prefill[pick] += new[pick]
+        eid = engines[pick].engine_id
+        self._prefill_of[call.call_id] = (eid, int(new[pick]))
         return eid
 
 

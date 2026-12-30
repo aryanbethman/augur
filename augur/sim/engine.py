@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import time
+from array import array
 from collections import deque
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -256,17 +257,32 @@ class SimEngine:
         self.asleep_until = 0  # its loop sleeps after some empty steps (Coordinator._sleep_after_empty_step)
         self.step_log: list[tuple] | None = None  # (start_ns, dur_ns, total, prefill_tokens, n_decode, n_prefill)
 
-    def block_hasher(self, token_ids) -> list:
+    def block_hasher(self, token_ids, earlier: tuple | None = None) -> tuple[list, tuple | None]:
         """The prompt's block hashes as this engine's KV events name them: vLLM's own request block hasher
-        (chained, over full blocks). Empty when prefix caching is off. Called by: router.KvAware."""
+        (chained, over full blocks). Empty when prefix caching is off. Also returns what to pass as ``earlier`` with a
+        later prompt of the same session: if that one starts with this one's blocks, only the rest is hashed.
+        Called by: router.KvAware."""
         hasher = self.core.request_block_hasher
         if hasher is None:
-            return []
+            return [], None
         from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-        ids = token_ids_as_vllm(token_ids)
-        req = SimpleNamespace(all_token_ids=ids, _all_token_ids=ids, num_tokens=len(token_ids), block_hashes=[],
+        ids, width = token_ids_as_vllm(token_ids), 8 * self.vllm_config.cache_config.block_size
+        raw = array("Q", token_ids).tobytes()
+        known, chain = [], []
+        if earlier is not None:
+            names, start, last = earlier
+            if len(raw) >= len(names) * width and hash(raw[:len(names) * width]) == start:
+                known, chain = list(names), [last] * len(names)  # vLLM reads how many there are, and the last one
+        req = SimpleNamespace(all_token_ids=ids, _all_token_ids=ids, num_tokens=len(token_ids), block_hashes=chain,
                               mm_features=None, lora_request=None, cache_salt=None, prompt_embeds=None)
-        return [maybe_convert_block_hash(h) for h in hasher(req)]
+        fresh = hasher(req)
+        last = fresh[-1] if fresh else chain[-1] if chain else None
+        known += [maybe_convert_block_hash(h) for h in fresh]
+        if not known or len(known) != len(raw) // width:
+            return known, None
+        # vLLM's default names are 64-bit integers: as arrays, those of 51,200 sessions fit in memory
+        names = array("Q", known) if isinstance(known[0], int) else known
+        return known, (names, hash(raw[:len(known) * width]), last)
 
     def take_kv_events(self) -> list:
         """The KV events vLLM published since the last call, in order. Called by: Coordinator._on_step_done."""
