@@ -1087,13 +1087,16 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
   landings, load changes and arrivals in time order. One stop then serves every arrival in 1.5 ms. One process against 2 to 6 workers: 440 random small configurations identical
   (80 of them prefill/decode; vLLM 0.33 and 0.36; front end delays of 0 to 60 ms; 46,630 calls, 1,077,222 steps). They first found an error in this change, before it was committed: a call
   sent by a session within the window saw loads from the window's end (`tests/test_parallel.py` has the case).
-  The same summaries as the old code in the first two rows; the third has no old run with the same API-server times. "Router lookups" is the change above, and ran beside another simulation.
+  The same summaries as the old code wherever there is a "before"; the third row has no old run with the same API-server times. "Router lookups" is the change above, and ran beside another simulation.
 
-| kv-aware, 64 shared prompts, 16 workers, one run each | Before | Router lookups | And running ahead |
+| kv-aware, 64 shared prompts unless noted, 16 workers, one run each | Before | Router lookups | And running ahead |
 | --- | --- | --- | --- |
 | 256 engines (1,024 GPUs) | 295 s | 299 s | 274 s |
 | 1,024 engines (4,096 GPUs) | 1,803 s | 1,451 s | 1,148 s |
 | 4,096 engines (16,384 GPUs) | - | - | 4,987 s |
+| 4,096 engines, 1,024 shared prompts | 16,338 s | - | 4,970 s |
+
+  The gain grows with the number of engines: 1.1x, 1.6x and 3.3x at 1,024, 4,096 and 16,384 GPUs.
 - **The check for steps shorter than the workers rely on was too strict:** it stopped a prefill/decode run with KV offload at a step of 96 ns that only waited for KV. Such steps give no token and are now left out.
 - **Two errors of the one-process loop found that way (2026-12-30).** After a step that computed nothing but preempted a request,
   left KV stores to submit or reported a transfer, vLLM's loop sleeps 1 ms and steps again. augur took that step at the next event of any engine. It now

@@ -106,7 +106,7 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    found for it also makes ordinary runs with 16 workers 1.7-2.3x faster at 512 GPUs, 1.4x at 1,024 and no faster at 16,384 (docs/accuracy.md section 7).
    [x] With shared system prompts the routers' lookups held the workers up (2026-12-30): the default router is now 2.1x faster at 1,024 GPUs and 3.3x at 4,096,
    kv-aware 1.2x at 4,096, same results. [x] kv-aware stopped the workers at every call; they now run ahead by the API server's 1.5 ms (same results,
-   1.6x faster than before at 4,096 GPUs with the lookups; 16,384 GPUs in 83 minutes). [ ] The two 16,384-GPU runs with 1,024 prompts again, for the speed (running).
+   with the lookups 1.6x faster than before at 4,096 GPUs and 3.3x at 16,384: 4.5 hours to 83 minutes). [ ] The default router at 16,384 GPUs with 1,024 prompts again, for the speed (running).
    Left out: `--pd-contention`, client timeouts and cancelled calls, shared CXL pools.
 2. [ ] **Router choice at scale, for real.** 2 real engines anchor placement (augur matches 95-100%), but augur and BLIS rank
    the routers differently at 64 and 1,024 engines. Settling which router is best needs more GPUs (rented).
