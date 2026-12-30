@@ -1060,7 +1060,7 @@ be shared; it no longer does (CPU per step, below). vLLM's stats and logging are
 | 256 engines (1,024 GPUs), cache-aware, 64 shared prompts, before / after | - | - | - | 218 / 158 s |
 | 4,096 engines (16,384 GPUs), cache-aware, 1,024 shared prompts, before / after | - | - | - | 2,350 / 2,511 s |
 
-  The gain shrinks with size and is gone at 16,384 GPUs. In a later run of that size neither side was busy (main process about 40% of a core, workers 14 to 25% each),
+  The gain shrinks with size and is gone at 16,384 GPUs. The default router with 1,024 shared prompts on the code of 2026-12-30, evening (below): 2,536 s, no faster either. In another run of that size neither side was busy (main process about 40% of a core, workers 14 to 25% each),
   so they wait for each other; the likely reason is that among 51,200 sessions some call can always finish soon.
 
   One run each on a quiet host, the two one-process runs side by side. The request CSVs of each row are the same bytes, except the last row's: its
@@ -1647,7 +1647,23 @@ calls, but three get about 1,000 each where the average is 191.
 - **kv-aware is again best:** 405 and 421 ms; 402 to 421 at the smaller sizes.
 - **With 50 sessions per prompt the gap is the same at every size:** kv-aware's mean TTFT is 26% lower at 1,024 and 4,096 GPUs and 27% at 16,384.
 - **With 64 prompts the gap is 43%, against 69% at 4,096 GPUs, and it is in the tail:** the medians are 3% apart, the default's p99 is 4.1 times kv-aware's. So the default does not simply get worse with more
-  sessions per prompt: 800 do better than 200. Why is not known: engines were not counted at this size, and each case ran once.
+  sessions per prompt: 800 do better than 200. The next table shows why.
+
+**The default router by sessions per prompt (simulated, 2026-12-31).** 1,024 GPUs as above, 3,200 sessions, three router seeds each (they only draw between equally good engines). "Rule" is the share of calls routed while
+the imbalance rule held (one engine more than 64 calls and 1.5 times above the emptiest: the prefix is ignored and the emptiest engine taken).
+
+| Prompts | Sessions per prompt | TTFT mean, ms (three seeds) | Prefix hits | Rule | When it held |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 50 | 543, 543, 543 | 95.1% | 0% | never; 64 of the 256 engines used |
+| 32 | 100 | 898, 1,131, 1,011 | 88.5-90.7% | 6.5-10.5% | from 90 s, for 3 minutes or more |
+| 16 | 200 | 961, 1,048, 1,098 | 87.8-89.3% | 12.1-16.5% | from 30 s, for about 3 minutes |
+| 8 | 400 | 1,063, 1,062, 988 | 89.3-90.5% | 12.1-16.8% | from 30 s, for 3.5 minutes |
+| 4 | 800 | 600, 551, 659 | 93.3-94.2% | 2.2-3.9% | mostly the first minute |
+| 2 | 1,600 | 756, 756, 757 | 94.2% | 1.5% | the first minute only |
+
+- **The default is worst in the middle,** at 100 to 400 sessions per prompt. With 50 no engine gets busy enough for the rule. With 800 or more it holds at once, while sessions are short: it spreads them over all engines,
+  and they stay there. In between it holds for minutes in the busy part of the run and sends long sessions away from their prefix. That the rule causes the slow calls is read from the counts, not tested by changing it.
+- So the default against kv-aware at one number of sessions per prompt says little about another.
 
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
 nothing are priced within 0.4%. Steps with sharing are 5.9% too fast, steps with a chunk of 1,900 tokens or more 3.7%, all steps 4.7%. Measured on the kernel
