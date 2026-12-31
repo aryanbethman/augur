@@ -1666,6 +1666,16 @@ the imbalance rule held (one engine more than 64 calls and 1.5 times above the e
   and they stay there. In between it holds for minutes in the busy part of the run and sends long sessions away from their prefix.
 - **The rule rescues the default, it is not what makes it slow.** Switched off (threshold 1,000,000 calls, router seed 0), every prompt stays on one engine and calls queue there without end: mean TTFT 15.5 s with 32 prompts, 151 s with 16, 434 s with 8,
   988 s with 4 and 2,073 s with 2, against 0.6 to 1.1 s with the rule. A tighter rule (thresholds 4 and 1.0, first table) does worse as well: 1,195 ms with 64 prompts, 856 with 4.
+- **Where the extra TTFT comes from** (router seed 0, every routing decision matched to its call; "extra" is over kv-aware's mean):
+
+| Prompts | Calls sent while the rule held: share, mean TTFT, prefix hits | Share of the extra TTFT: those calls | Calls sent to an engine with 32 or more in flight | All others |
+| --- | --- | --- | --- | --- |
+| 4 | 2.4%, 2,590 ms, 33% | 30% | 67% | 4% |
+| 8 | 16.8%, 2,267 ms, 55% | 48% | 22% | 30% |
+| 16 | 12.1%, 3,101 ms, 36% | 59% | 12% | 29% |
+
+  With 8 and 16 prompts most of it comes from calls sent away from their prefix, which compute 5,500 to 7,500 new tokens instead of about 650. With 4 it is the queue on the few engines that follow a prompt.
+  The others wait too (597 to 658 ms instead of about 410), probably behind those long prefills.
 - **Sessions per prompt alone do not decide it.** At 4,096 GPUs (1,024 engines) 16 prompts, again 800 sessions each, give 1,117 ms: the rule held for 18.7% of the calls, over the first 4 minutes, and hits fell to 86.9%.
   64 prompts (200 each) give 1,323 and 1,313 ms with two router seeds (rule 14.8 and 13.6%). At both sizes the slow cases are those where the rule holds for minutes; what makes it end early at 1,024 GPUs with 4 prompts is not known,
   and the rule was not counted in the 16,384-GPU run with 64 prompts (738 ms).
