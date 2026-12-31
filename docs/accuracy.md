@@ -1206,6 +1206,10 @@ configuration, so augur used to stop there. It now gives vLLM its own CUDA platf
 which schedules differently; augur takes vLLM's own path for a process that sees no device yet, which keeps Triton. On a
 host whose driver was down, the eight recorded real runs below replay exactly, as they did with the GPU.
 
+**No driver installed (2026-12-31).** That host still had the driver's files. The first CI run had not, and every job failed: vLLM's compiled operations are linked against the driver's `libcuda.so.1`, and without it vLLM's CUDA platform
+cannot be imported. augur now loads a stand-in first, a library of the same name built in memory whose three functions answer "no device"; vLLM's own libraries then load unmodified. A run gives the same bytes with and without it
+(`tests/test_vllm_platform.py`), on 0.33 and 0.36.
+
 **The recorded real runs on vLLM 0.33 and 0.36.** All were recorded on vLLM 0.33 (section 1). Replayed on 0.36 they show
 what the scheduler of 0.36 would have decided at the same arrivals and step times (`--block-size 16`, 0.33's default):
 
