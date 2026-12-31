@@ -1797,6 +1797,17 @@ answer is the same and most of the errors above were the cache size (two agents 
 **Runs with KV offload are 3% off, mostly too fast (8 recorded runs; TTFT 4.7%).** What it is not: a cost of offload in every step (the same made-up batches on a real server with a 16 GiB CPU tier and without: 0.01 ms apart, two runs each), or a different mix of steps.
 What it is, in part: decode steps within three steps of a finished load take 0.6 to 4.3 ms longer, as the copy takes memory bandwidth; steps far from any transfer do not (median +0.01 and -0.12 ms). `--contention on` models this, but switched on it makes the eight runs worse
 (latency 3.00 -> 3.28%, TTFT 4.7 -> 5.2%: SWE-bench up to 1.3 points better, both AgentX runs about 4.5 points slower), so it stays off by default.
+Tested again on 2026-12-31, because those were single simulations: every run simulated 8 times with session arrivals moved by up to 50 ms, rule fixed first (both mean errors must fall; the two AgentX runs, repeats of one workload, count once, against their mean).
+Latency error 2.88% off and 2.97% on, TTFT 3.85 and 4.00%: it stays off. The AgentX difference above was mostly chance (now about 1 point); SWE-bench moves by 0.7 points at most.
+
+| Offload run, contention off | TTFT error, mean (8 simulations) | Latency error, mean (8 simulations) |
+| --- | --- | --- |
+| SWE-bench, 16 GiB, sync | -6.7% (-7.3 to -6.2) | -5.5% (-6.1 to -5.1) |
+| SWE-bench, 16 GiB, async | -3.4% (-4.2 to -2.7) | -2.8% (-3.4 to -2.2) |
+| SWE-bench, 8 GiB, four eviction policies | -1.8 to -3.8% | -1.4 to -3.1% |
+| AgentX, 16 GiB, first / second real run | +11.8 / -2.8% | +3.6 / -0.6% |
+
+In all six SWE-bench runs the real server is slower than every one of the 8 simulations, so 1.4 to 5.5% there is augur being too fast, not chance. The cause is still open. AgentX is within what two real runs differ by.
 
 **Agents with speculative decoding, real for the first time.** SWE-bench, 50 sessions, ngram drafts of 3 tokens, one RTX 4060 Ti: latency -1.7% synchronous and -1.0% asynchronous, TTFT -2.0 and
 -0.8%, TPOT -0.6 and -1.7%. The price of an uneven batch jumps by 15-20% from one to two query tokens; the kernel does too, by 26% (21% for equal contexts), and on average the price is 3% above

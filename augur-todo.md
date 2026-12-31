@@ -119,7 +119,7 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    eight new workloads 11.7 to 3.8% together with the API server's times). Qwen3-4B: measured (2.6-4.0% too fast), but not adopted: latency over 13 recorded runs 1.554 to 1.562%,
    over eight new light workloads 2.43 to 2.60%. Closed. H100 and RTX PRO 6000 need their GPUs.
 5. [ ] **Small errors found on the way:** runs with KV offload are 3% off, mostly too fast: steps beside a load are 0.6-4.3 ms slower in reality, and `--contention on`, which
-   models that, makes the recorded runs worse (3.00 to 3.28%), above all AgentX: find out why before touching the default; two agents at a time in synchronous mode are 4% too slow;
+   models that, makes the recorded runs worse (3.00 to 3.28%), above all AgentX: tested again with 8 simulations per run (2026-12-31): no help (2.88 to 2.97%), it stays off; the six SWE-bench runs are truly too fast (1.4-5.5%), cause open; two agents at a time in synchronous mode are 4% too slow;
    a disconnect takes 0.3 ms, not 1.5; the first token reaches the client later after a long prompt (0.9 ms at 256 tokens, 10.4 at 20,000; augur 2.0).
 6. [~] **Sharing between sessions at scale:** copies of `--replicate-sessions` can now share a system prompt per group
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
