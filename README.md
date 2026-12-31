@@ -189,7 +189,7 @@ augur-todo.md          every feature and how it was checked, then open work in p
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[test]"
-.venv/bin/python -m pytest      # about 550 tests; those comparing with LLMServingSim need its fork
+.venv/bin/python -m pytest      # about 700 tests; those comparing with LLMServingSim need its fork
 ```
 
 No GPU, driver or CUDA install is needed. The `Dockerfile` builds an image with `augur` as its
