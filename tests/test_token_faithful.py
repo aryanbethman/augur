@@ -9,6 +9,7 @@ runner's Triton kernels run on CPU (TRITON_INTERPRET), and requests of the real 
 import csv
 import glob
 import gzip
+import importlib.util
 import json
 import os
 import random
@@ -22,7 +23,7 @@ from augur.sim.ngram import Context, as_int32, v2_drafts
 from augur.verify.replay import compare
 
 K, MIN_N, MAX_N = 3, 2, 4
-BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--num-gpu-blocks", "400", "--max-num-seqs", "16",
+BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16",
         "--max-model-len", "4096", "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8",
         "--fixed-per-token-us", "15", "--step-cpu-us", "0", "--quiet", "--num-speculative-tokens", str(K)]
 SCHEDULING = {"sync": "--no-async-scheduling", "async": "--async-scheduling"}
@@ -177,6 +178,7 @@ def test_filler_ids_beyond_int32_match_nothing():
     assert list(c.ids) == [1, 2, 3, 4, 5, 6, 7]
 
 
+@pytest.mark.skipif(importlib.util.find_spec("vllm.v1.spec_decode.ngram_proposer") is None, reason="this vLLM has no V1 runner")
 def test_the_v1_runner_uses_vllm_s_cpu_proposer(tmp_path, repeating):
     prompt, loop, noise = repeating
     wl = write_trace(tmp_path / "t.jsonl", [(0.0, prompt, loop)])
@@ -190,6 +192,7 @@ KERNELS = """
 import json, os, sys
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
+import augur.sim  # with no GPU, vLLM leaves Triton out unless augur's platform is in place
 from vllm.v1.worker.gpu.spec_decode.ngram import speculator as S
 rows, K, MIN_N, MAX_N, L, BL = json.load(sys.stdin)
 B, NB = len(rows), -(-L // BL)

@@ -39,8 +39,7 @@ def key(i: int) -> bytes:
 def serve(policy, req_id: str, keys, reused=()):
     """One request: stores the keys it has not got (head to tail), then finishes."""
     ctx = ReqContext(req_id=req_id)
-    for pos, k in enumerate(keys):
-        ctx.set_offload_key_position(k, 16 * (pos + 1))
+    ctx._offload_key_positions.update((k, 16 * (pos + 1)) for pos, k in enumerate(keys))
     for k in keys:
         if policy.get(k) is None:
             policy.insert(k, ChunkStatus(0), ctx)
@@ -81,7 +80,7 @@ def test_tool_wait_hands_priority_back_when_the_running_request_finishes():
     serve(p, "augur.b#0.", b)
     run = ReqContext(req_id="augur.a#1.")
     for pos, k in enumerate(a):
-        run.set_offload_key_position(k, 16 * (pos + 1))
+        run._offload_key_positions[k] = 16 * (pos + 1)
     p.touch(a, run)  # a runs: its blocks go first
     p.on_request_finished((tuple(a),), set(), set(a), run)  # done: a waits again, as the freshest
     assert not p._inflight

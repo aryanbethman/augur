@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -22,9 +23,23 @@ from augur.cost import StepShape
 from augur.trace.workload import Call, Session, Workload, call_id
 
 
+_REAL_PD_RID = re.compile(r'(?<=")[^"]*augur\.([^."]+@[pd])\.[^"]*(?=")')
+
+
 def read_log(path: str) -> list[dict]:
+    """A step log's events. The prefill and decode halves of a call, which a real server logs as
+    ``cmpl-augur.<call_id>@p.-0-<suffix>``, get augur's own names, ``<call_id>@p`` and ``@d``."""
     with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+        return [json.loads(_REAL_PD_RID.sub(r"\1", line) if "@p." in line or "@d." in line else line)
+                for line in f if line.strip()]
+
+
+def _of_real_pd_servers(path: str) -> bool:
+    """Whether real prefill/decode servers wrote the log (their request ids are wrapped, augur's are not). Only then does the
+    log say when transfers were over: augur's own leaves out what vLLM 0.36 hears of as a step ends, and its replay
+    computes the same transfers again. Called by: ReplayCost.from_log."""
+    with open(path) as f:
+        return any(_REAL_PD_RID.search(line) for line in f if '"add"' in line)
 
 
 def is_async(events: list[dict]) -> bool:
@@ -69,9 +84,8 @@ def steps(events: list[dict]) -> list[tuple[dict, dict | None]]:
 class ReplayCost:
     """Step k costs what step k took in the log.
 
-    If the engine still had unfinished requests after step k, the next step
-    followed at once, so the duration runs to the next step's start (vLLM's
-    loop overhead included). Otherwise it runs to step k's own update."""
+    If the engine still had unfinished requests after step k, its next schedule
+    followed at once, so the duration runs to that (vLLM's loop overhead included). Otherwise it runs to step k's own update."""
 
     durations: list[int]
     starts: list[int] = field(default_factory=list)  # each step's logged start, log time 0 = first event
@@ -79,8 +93,7 @@ class ReplayCost:
     # tokens it was scheduled in each step (1 + drafts for a decode), by call id.
     outs: list[dict] = field(default_factory=list)
     toks: list[dict] = field(default_factory=list)
-    # KV offload: job id -> when the logged worker reported it finished (the
-    # start of the step whose output carried it; the worker polls then).
+    # KV offload: job id -> an instant to end it at, so that the step whose output carried it reports it (_reported_at).
     kv_done: dict[int, int] = field(default_factory=dict)
     # Every logged schedule, empty ones too (log time 0 = first event): an
     # empty step can still matter (it hands a KV connector new requests).
@@ -105,6 +118,21 @@ class ReplayCost:
     # call id -> the logged time of the schedule that first scheduled it. A structured-output request's grammar was
     # compiled by then (and not by the schedule before), which is all replay needs of the compile time.
     first_sched_ns: dict[str, int] = field(default_factory=dict)
+    # Prefill/decode, a decode engine's log. call id -> when the call reached it (a real proxy takes some time after the
+    # prefill), and an instant for its KV pull to end at, so that the step the log says reports it (_reported_at).
+    decode_add_ns: dict[str, int] = field(default_factory=dict)
+    pull_end_ns: dict[str, int] = field(default_factory=dict)
+    # The same for a prefill engine, which frees a call's blocks once it hears that they were pulled.
+    sent_ns: dict[str, int] = field(default_factory=dict)
+    # Where a step reports what ended while it ran (vLLM 0.36), a time is not enough: a replayed step can end some ms before
+    # the logged one. Index (in durations) of a step -> the calls whose pull, and whose sending, its output reported.
+    kv_reports: dict[int, tuple[list, list]] = field(default_factory=dict)
+    steps_done: int = 0
+    # LMCache: call id -> its lookups in order, (time of the schedule that first saw the answer, tokens found), and the
+    # instants for its loads to end at and its blocks to be let go at (_reported_at). None: the log has no lookups.
+    lookups: dict[str, list] | None = None
+    loads_end_ns: dict[str, list] = field(default_factory=dict)
+    let_go_ns: dict[str, int] = field(default_factory=dict)
 
     def next_round_ns(self) -> int:
         if self.round_k >= len(self.rounds):
@@ -118,6 +146,10 @@ class ReplayCost:
         i = bisect.bisect_left(self.sched_times, now_ns)
         return self.sched_times[i] if i < len(self.sched_times) else None
 
+    def schedules_at(self, now_ns: int) -> int:
+        """How many schedules the log has at this very instant. Called by: Coordinator._replay_holds."""
+        return bisect.bisect_right(self.sched_times, now_ns) - bisect.bisect_left(self.sched_times, now_ns)
+
     @classmethod
     def from_logs(cls, paths: list[str]) -> list["ReplayCost"]:
         """One cost per engine log. Several engines share one time zero: the
@@ -129,13 +161,18 @@ class ReplayCost:
 
     @classmethod
     def from_log(cls, path: str, t0: int | None = None) -> "ReplayCost":
+        from augur.sim.offload import POLLS_AT_STEP_END
         ev = read_log(path)
         t0 = min(e["t"] for e in ev) if t0 is None else t0
         st = steps(ev)
         outs = [{call_id(r): n for r, n in u["out"].items()} for _, u in st]
         toks = [{call_id(r): n for r, n in s["tok"].items()} for s, _ in st]
         sched_t = {e["k"]: e["t"] for e in ev if e["ev"] == "sched"}
-        kv_done = {jid: sched_t[e["k"]] - t0 for e in ev if e["ev"] == "upd" for jid in e.get("jobs", ())}
+        ran = {e["k"] for e in ev if e["ev"] == "sched" and e["tok"]}
+        if any(e["ev"] == "round" for e in ev):
+            ran = set()  # a data-parallel rank's step is priced after its worker has polled (SimWorker._offload_output)
+        kv_done = {jid: _reported_at(e, sched_t, ran, is_async(ev)) - t0
+                   for e in ev if e["ev"] == "upd" for jid in e.get("jobs", ())}
         kv_done_step = {jid: i for i, (_, u) in enumerate(st) for jid in u.get("jobs", ())}
         sched_times = sorted(t - t0 for t in sched_t.values())
         first_sched_ns: dict[str, int] = {}
@@ -143,6 +180,25 @@ class ReplayCost:
             if e["ev"] == "sched":
                 for r in e["tok"]:
                     first_sched_ns.setdefault(call_id(r), e["t"] - t0)
+        pd = {} if not _of_real_pd_servers(path) else {
+              "decode_add_ns": {call_id(e["rid"]): e["t"] - t0 for e in ev if e["ev"] == "add" and e["rid"].endswith("@d")},
+              **{field: {call_id(r): _reported_at(e, sched_t, ran, is_async(ev)) - t0
+                         for e in ev if e["ev"] == "upd" for r in e.get(key, ())}
+                 for field, key in (("pull_end_ns", "recv"), ("sent_ns", "sent"))}}
+        if pd and POLLS_AT_STEP_END:
+            pd["kv_reports"] = {i: ([call_id(r) for r in u.get("recv", ())], [call_id(r) for r in u.get("sent", ())])
+                                for i, (_, u) in enumerate(st) if "recv" in u or "sent" in u}
+        if any("look" in e for e in ev):
+            pd = {"lookups": {}, "loads_end_ns": {}, "let_go_ns": {}}
+            for e in ev:
+                for r, tokens in e.get("look", ()):
+                    pd["lookups"].setdefault(call_id(r), []).append((e["t"] - t0, tokens))
+                if e["ev"] == "upd":
+                    at = _reported_at(e, sched_t, ran, is_async(ev)) - t0 if "recv" in e or "sent" in e else None
+                    for r in e.get("recv", ()):
+                        pd["loads_end_ns"].setdefault(call_id(r), []).append(at)
+                    for r in e.get("sent", ()):
+                        pd["let_go_ns"][call_id(r)] = at
         rec = [e for e in ev if e["ev"] == "round"]
         rounds, round_dummy = [e["dur"] for e in rec], [e["dummy"] for e in rec]
         round_start, round_sched, round_upd, sched_at, upd = [e["t"] - t0 for e in rec], [], [], None, None
@@ -177,22 +233,34 @@ class ReplayCost:
             return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
                        round_dummy=round_dummy, round_start=round_start, round_sched=round_sched,
                        round_upd=round_upd, add_round=add_round, rids=rids, kv_done_step=kv_done_step,
-                       first_sched_ns=first_sched_ns)
+                       first_sched_ns=first_sched_ns, **pd)
         d = []
         for i, (s, u) in enumerate(st):
             if u["left"] > 0 and i + 1 < len(st):
-                d.append(st[i + 1][0]["t"] - s["t"])
+                # To the next schedule, also one that found nothing to run: an engine whose requests all wait for KV to
+                # arrive (prefill/decode over a slow link) is idle, not in a long step.
+                d.append(sched_t.get(s["k"] + 1, st[i + 1][0]["t"]) - s["t"])
             else:
                 d.append(u["t"] - s["t"])
         return cls(d, [s["t"] - t0 for s, _ in st], outs, toks, kv_done, sched_times, rounds=rounds,
                    round_dummy=round_dummy, round_start=round_start, round_sched=round_sched, round_upd=round_upd,
                    add_round=add_round, rids=rids, kv_done_step=kv_done_step,
-                   first_sched_ns=first_sched_ns)
+                   first_sched_ns=first_sched_ns, **pd)
 
     def reported_this_step(self, job_id: int) -> bool:
         """The logged worker reported offload job ``job_id`` in the step being replayed now (the last one priced).
         Called by: SimOffloadWorker (through SimEngine)."""
         return self.kv_done_step.get(job_id) == self.k - 1
+
+    def step_done(self) -> tuple[list, list]:
+        """A replayed step has ended: the calls whose KV pull, and whose sending, its output reports (0.36 only).
+        Called by: Coordinator._replay_reports."""
+        self.steps_done += 1
+        return self.kv_reports.get(self.steps_done - 1, ((), ()))
+
+    def reported_by_a_step(self, call_id: str, sending: bool) -> bool:
+        """Whether ``step_done`` will hand out the call. Called by: Coordinator._start_transfers."""
+        return any(call_id in r[sending] for r in self.kv_reports.values())
 
     def step_ns(self, shape: StepShape) -> int:
         if self.k >= len(self.durations):
@@ -200,6 +268,18 @@ class ReplayCost:
         d = self.durations[self.k]
         self.k += 1
         return d
+
+
+def _reported_at(upd: dict, sched_t: dict[int, int], ran: set[int], async_run: bool) -> int:
+    """An instant for a transfer to end at so that the worker reports it in the step of ``upd``, as the log says. A worker
+    that polls when it launches a step (vLLM 0.33): the step's start. One that polls until the step ends (0.36): after
+    the step before has ended and by the time this one does; a step that ran nothing polls once, at its start.
+    Called by: ReplayCost.from_log."""
+    from augur.sim.offload import POLLS_AT_STEP_END
+    start = sched_t[upd["k"]]
+    if not POLLS_AT_STEP_END or upd["k"] not in ran:
+        return start
+    return upd["t"] if async_run else start + 1
 
 
 def _drop_idle_rounds(costs: list[ReplayCost]) -> None:
@@ -236,6 +316,7 @@ class ReplayWorkload(Workload):
     _arrivals: dict = field(default_factory=dict)
     _arr_time: dict = field(default_factory=dict)  # logged Request.arrival_time (a scheduler may order by it)
     _after_sched: set = field(default_factory=set)
+    _aborts: dict = field(default_factory=dict)
 
     def __post_init__(self):
         super().__post_init__()
@@ -246,6 +327,9 @@ class ReplayWorkload(Workload):
             for e in ev:
                 if e["ev"] == "sched":
                     last_sched_t = e["t"]
+                elif e["ev"] == "abort":
+                    # 1 ns apart: the blocks are freed, and later evicted, in the logged order
+                    self._aborts.update((call_id(rid), e["t"] - t0 + i) for i, rid in enumerate(e["rids"]))
                 elif e["ev"] == "add":
                     if e["rid"].endswith("@d"):
                         continue  # a decode engine's request follows its prefill (PD): not a client arrival
@@ -275,10 +359,12 @@ class ReplayWorkload(Workload):
                 continue  # not in this run (e.g. a shorter run of the trace)
             c.arrival_ns = t
             c.arrival_time = self._arr_time.get(c.call_id)
+            c.abort_ns, c.cancel_after_ns = self._aborts.get(c.call_id), None  # when the client gave up is in the log
             c.session_id = None  # released by time, not by the previous call
             c.after_step_start = c.call_id in self._after_sched
             out.append(c)
-        out.sort(key=lambda c: (c.arrival_ns, c.call_id))
+        logged = {cid: i for i, cid in enumerate(self._arrivals)}  # requests that came in the same instant: the log's order
+        out.sort(key=lambda c: (c.arrival_ns, logged[c.call_id]))
         missing = set(self._arrivals) - {c.call_id for c in out}
         if missing:
             raise ValueError(f"{len(missing)} logged requests are not in the trace, e.g. {next(iter(missing))}")

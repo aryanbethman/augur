@@ -18,7 +18,7 @@ from augur.sim.engine import _tokenizer_dir
 from augur.sim.grammar import StructuredOutputsError
 from augur.verify.replay import compare
 
-BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--num-gpu-blocks", "600", "--max-model-len", "8192",
+BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-model-len", "8192",
         "--max-num-seqs", "16", "--max-num-batched-tokens", "512", "--fixed-step-ms", "8",
         "--fixed-per-token-us", "15", "--quiet"]
 SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}, "c": {"enum": ["a", "b"]}},
@@ -131,10 +131,76 @@ def test_replay_reproduces_every_step(tmp_path, wl, tokenizer, mode):
     assert r["identical_steps"] == r["steps_a"] == r["steps_b"], r["at_first_difference"]
 
 
+# vLLM runs DP ranks in lockstep for MoE models only; this one has Qwen3-1.7B's vocabulary
+MOE_DP = ["--model", "Qwen/Qwen3-30B-A3B-Instruct-2507", "--tokenizer", "Qwen/Qwen3-1.7B", "--hardware", "RTXPRO6000",
+          "--cost", "tables", "--dp", "2", "--enable-expert-parallel"]
+SETTINGS = {
+    "async": [],
+    "sync": ["--no-async-scheduling"],
+    "ngram async": ["--num-speculative-tokens", "3"],
+    "ngram sync": ["--num-speculative-tokens", "3", "--no-async-scheduling"],
+    "prefill/decode async": ["--prefill-engines", "1", "--decode-engines", "2"],
+    "prefill/decode sync": ["--prefill-engines", "1", "--decode-engines", "1", "--no-async-scheduling"],
+    "dp async": MOE_DP,
+    "dp sync": [*MOE_DP, "--no-async-scheduling"],
+    "tight cache ngram": ["--num-speculative-tokens", "3", "--block-size", "16", "--num-gpu-blocks", "40", "--max-model-len", "512"],
+}
+
+
+@pytest.fixture()
+def emitted(monkeypatch):
+    """The tokens each grammar-bound request is sent, by call id, as vLLM's scheduler outputs them."""
+    from augur.sim.coordinator import Coordinator
+    from augur.trace.workload import call_id
+    seen: dict[str, list[int]] = {}
+    real = Coordinator._on_step_done
+
+    def tap(self, ev):
+        for eco in ev.payload[1].values():
+            for o in eco.outputs:
+                if not o.request_id.endswith("@p"):  # the prefill half's token goes to the proxy
+                    seen.setdefault(call_id(o.request_id), []).extend(o.new_token_ids)
+        return real(self, ev)
+    monkeypatch.setattr(Coordinator, "_on_step_done", tap)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    return seen
+
+
+def test_no_setting_changes_what_a_grammar_yields(wl, tokenizer, emitted):
+    """Speculation, disaggregation, DP and preemption change when tokens come, never which: the simulated model's choice
+    depends on the grammar and the position alone, and a draft is accepted only if it is that choice."""
+    from augur.cli import main
+    texts = {}
+    base = [f for f in BASE if f not in ("--fixed-step-ms", "8", "--fixed-per-token-us", "15")]  # fixed cost only
+    for name, flags in SETTINGS.items():
+        emitted.clear()
+        assert main([*(base if "tables" in flags else BASE), "--structured-outputs", "--workload", wl, *flags]) == 0, name
+        texts[name] = {i: emitted[f"req_{i}"] for i in range(12) if CONSTRAINTS[i % 4]}
+    for name, got in texts.items():
+        assert got == texts["async"], name
+    assert all(t[-1] in STOP for t in texts["async"].values())
+
+
+@pytest.mark.parametrize("mode", ["--async-scheduling", "--no-async-scheduling"])
+def test_ngram_drafts_speed_up_repetitive_grammars(tmp_path, tokenizer, emitted, capsys, mode):
+    """A grammar that repeats itself is what an ngram drafter can guess: some drafts pass vLLM's grammar check and are
+    accepted, so the call takes fewer steps than tokens."""
+    from augur.cli import main
+    ids = tokenizer("yes no " * 30).input_ids
+    path = tmp_path / "repeat.jsonl"
+    path.write_text(json.dumps({"input_toks": len(ids), "output_toks": 120, "arrival_time_ns": 0, "input_tok_ids": ids,
+                                "structured_outputs": {"regex": "(yes no ){20}"}}) + "\n")
+    steps = {}
+    for k in ("0", "3"):
+        assert main([*BASE, "--structured-outputs", "--workload", str(path), mode, "--num-speculative-tokens", k]) == 0
+        text = capsys.readouterr().out
+        steps[k] = json.loads(text[text.rindex("\n{") + 1:] if "\n{" in text else text)["steps"]
+    assert steps["3"] < 0.8 * steps["0"], steps
+
+
 @pytest.mark.parametrize("flags, message", [
-    (["--dp", "2"], "--dp"),
-    (["--num-speculative-tokens", "3"], "speculative decoding"),
-    (["--prefill-engines", "1", "--decode-engines", "1"], "prefill/decode"),
+    (["--num-speculative-tokens", "3", "--speculative-method", "eagle"], "EAGLE or MTP"),
+    (["--num-speculative-tokens", "3", "--spec-rate-only"], "--spec-rate-only"),
 ])
 def test_unsupported_settings_are_refused(wl, flags, message):
     r = run(["--structured-outputs", "--workload", wl, *flags], check=False)

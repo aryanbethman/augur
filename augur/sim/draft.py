@@ -165,14 +165,15 @@ def draft_kv_spec(vllm_config, target_specs):
     n = draft_layer_count(vllm_config)
     if not n:
         return None
-    from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, MLAAttentionSpec
-    target = next((spec for spec in target_specs.values() if isinstance(spec, AttentionSpec)), None)
-    if isinstance(target, MLAAttentionSpec):
+    from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+
+    from augur.sim.vllm_compat import is_full_attention, spec_of, with_heads
+    target = next((x for x in target_specs.values() if isinstance(spec_of(x), AttentionSpec)), None)
+    if target is not None and isinstance(spec_of(target), MLAAttentionSpec):
         return target, n
-    if type(target) is not FullAttentionSpec:
+    if target is None or not is_full_attention(target):
         kind = "no attention layer" if target is None else type(target).__name__
         raise ValueError(f"{vllm_config.speculative_config.method} drafting is modelled for full-attention and MLA "
                          f"targets only; this model's first attention layer is {kind}")
     dm, pc = vllm_config.speculative_config.draft_model_config, vllm_config.parallel_config
-    return FullAttentionSpec(block_size=target.block_size, num_kv_heads=dm.get_num_kv_heads(pc),
-                             head_size=dm.get_head_size(), dtype=target.dtype), n
+    return with_heads(target, dm.get_num_kv_heads(pc), dm.get_head_size()), n

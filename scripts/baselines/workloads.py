@@ -9,8 +9,8 @@ call, in arrival order, with
   these. No simulator models a front end (HTTP, tokenizer);
 * ``arrival_trace_s``, ``tool_wait_s``, ``frontend_s``, ``delivery_s``: augur's normal arrival process: a flat
   request or a session's first call is sent at the trace's time and reaches the engine a front end
-  (3.4 ms + 3 us per prompt token) later; a session's next call is sent the previous call's tool wait plus
-  8 ms (delivery) after that call completes, and reaches the engine a front end later;
+  (1.5 ms + 0.23 us per prompt token) later; a session's next call is sent the previous call's tool wait plus
+  2 ms (delivery) after that call completes, and reaches the engine a front end later;
 * ``arrival_aug_s`` (``arrivals``, after augur's normal run): when each call reached the engine in that run.
   Vidur and Frontier, which cannot loop a session through their own completions, and BLIS's flat requests take
   these; BLIS loops sessions itself (``think_time_us``);
@@ -639,9 +639,9 @@ def main(argv=None) -> int:
     # how BLIS's prefix groups and sessions are stated (see _encode_best): greedy is the encoding of the earlier runs
     pr.add_argument("--blis-encoding", choices=("greedy", "best"), default="greedy")
     # augur's front-end and delivery defaults (augur.cli), which its normal run applies to every call
-    pr.add_argument("--frontend-latency-ms", type=float, default=3.4)
-    pr.add_argument("--frontend-us-per-token", type=float, default=3.0)
-    pr.add_argument("--delivery-latency-ms", type=float, default=8.0)
+    pr.add_argument("--frontend-latency-ms", type=float, default=1.5)
+    pr.add_argument("--frontend-us-per-token", type=float, default=0.23)
+    pr.add_argument("--delivery-latency-ms", type=float, default=2.0)
     sub.add_parser("arrivals").add_argument("out")
     for n in ("vidur", "frontier", "blis"):
         sub.add_parser(n).add_argument("out")

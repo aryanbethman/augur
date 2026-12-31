@@ -3,13 +3,16 @@ existing fork profile with the measured provenance)."""
 
 import gzip
 import json
+from argparse import Namespace
 import os
 import subprocess
+import sys
 
 import pytest
 
 from augur import profile as P
 from augur.cost.profiles import default_fork
+from augur.profile_shared import cases
 
 FORK = default_fork()
 needs_fork = pytest.mark.skipif(not os.path.isdir(os.path.join(FORK, "workloads")),
@@ -42,7 +45,10 @@ def test_profiler_commands():
     a = args("--max-kv", "16384", "--no-skew")
     a.max_model_len = 16386
     cmd = P.profiler_command(a)
-    assert cmd[1:5] == ["-m", "profiler", "profile", "org/m"]
+    assert cmd[1:5] == ["-m", "augur.profile_grid", "profile", "org/m"]
+    assert P.profiler_command(a, only_skew=True)[2] == "profiler"
+    a.grid = "coarse"
+    assert P.profiler_command(a)[2] == "profiler"
     assert cmd[cmd.index("--tp") + 1] == "1,4"  # the profiler needs TP 1 in the sweep
     for flag, val in (("--attention-max-kv", "16384"), ("--max-num-batched-tokens", "8192"),
                       ("--max-num-seqs", "1024"), ("--max-model-len", "16386")):
@@ -88,6 +94,12 @@ def test_resume_markers(tmp_path):
     assert not w.done("layers", cmd)
     w.finish("layers", cmd)
     assert w.done("layers", cmd) and not w.done("layers", cmd + ["--force"]) and not w.done("skew", cmd)
+    w.finish("convert", cmd)
+    os.utime(tmp_path / "layers.done.json", ns=(0, 0))
+    assert not w.newer_than("convert")
+    w.finish("decode", cmd)  # measured after the conversion: convert again
+    os.utime(tmp_path / "convert.done.json", ns=(1, 1))
+    assert w.newer_than("convert")
 
 
 def test_cluster_config_needs_hardware_numbers():
@@ -102,11 +114,53 @@ def test_cluster_config_needs_hardware_numbers():
     assert P.cluster_config(odd)["link_bw"] == 32
 
 
+def test_memory_stage_reads_the_start_that_finds_the_compile_cached(tmp_path, monkeypatch):
+    """The first start of a model compiles it, which raises peak activation (Qwen3-4B on an RTX 4060 Ti: 1.03 GiB against
+    0.56 from then on) and shrinks the KV cache vLLM allots; a server in use has the compile cached."""
+    logs = [LOG, LOG.replace("4.02 GiB for peak", "3.50 GiB for peak")]
+    monkeypatch.setattr(P, "_run", lambda *args: logs.pop(0))
+    monkeypatch.setattr(P, "fork_config_path", lambda fork, model: __file__)
+    monkeypatch.setattr(P, "probe_spec", lambda a, d: {})
+    a = Namespace(tp=1, fork="", model="m", gpu_memory_utilization=0.9, max_model_len=1, max_batch_tokens=1, max_num_seqs=1)
+    P._memory(a, [{"index": 0}], tmp_path, [], tmp_path / "s.json", tmp_path / "m.json", {}, P.Work(tmp_path))
+    assert json.loads((tmp_path / "m.json").read_text())["peak_activation_gib"] == 3.5
+
+
 def test_memory_stage_skips_without_enough_gpus(tmp_path, capsys):
     a = args()
     P._memory(a, [{"index": 0}], tmp_path, [], tmp_path / "s.json", tmp_path / "m.json", {}, P.Work(tmp_path))
     assert "needs 4 visible GPUs" in capsys.readouterr().out
     assert not (tmp_path / "m.json").exists()
+
+
+def test_shared_stage_measures_one_ranks_heads_and_ends_up_in_the_profile(tmp_path, monkeypatch):
+    a = args()  # TP 4
+    cfg = {"num_attention_heads": 80, "num_key_value_heads": 8, "hidden_size": 8192}
+    cmd = P.shared_command(a, cfg, tmp_path / "shared.csv")
+    assert cmd[cmd.index("--q-heads") + 1:] == ["20", "--kv-heads", "2", "--head-dim", "102"]
+    assert cmd[cmd.index("--grid") + 1] == "all"
+    assert P.shared_command(a, {}, tmp_path / "shared.csv") is None
+
+    ran = []
+    monkeypatch.setattr(P, "_run", lambda cmd, *rest: ran.append(cmd))
+    work, out = P.Work(tmp_path), tmp_path / "p.json.gz"
+    convert = lambda: P._convert(a, [], tmp_path, ["convert"], out, tmp_path / "c.json", tmp_path / "m", tmp_path / "pr", {}, work, "bf16")  # noqa: E731
+    convert()
+    assert ran == [["convert"]]  # not measured: the tables only
+    (tmp_path / "shared.csv").write_text("")
+    work.finish("shared", cmd)
+    convert()
+    assert ran[-1][2:] == ["augur.profile_shared", "fit", str(tmp_path / "shared.csv"), "--profile", str(out)]
+    cmd = P.decode_command(a, cfg, tmp_path / "decode.json")
+    assert cmd[cmd.index("--q-heads") + 1:] == ["20", "--kv-heads", "2", "--head-dim", "102"]
+    (tmp_path / "decode.json").write_text("")
+    work.finish("decode", cmd)
+    convert()
+    assert ran[-1][2:] == ["augur.profile_decode", "fit", str(tmp_path / "decode.json"), "--profile", str(out)]
+
+
+def test_all_shared_grids_at_once():
+    assert cases("all") == cases("main") + cases("second") + cases("third") + cases("long")
 
 
 def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
@@ -117,7 +171,7 @@ def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
     (fork / "profiler" / "core" / "skew.py").write_text("")
     cfg = fork / "configs" / "model" / "org"
     cfg.mkdir(parents=True)
-    (cfg / "m.json").write_text('{"model_type": "llama", "max_position_embeddings": 131072}')
+    (cfg / "m.json").write_text('{"model_type": "llama", "max_position_embeddings": 131072, "num_attention_heads": 32, "hidden_size": 4096}')
 
     def boom(*a, **k):
         raise AssertionError("dry run executed a command")
@@ -128,7 +182,7 @@ def test_dry_run_runs_nothing(tmp_path, monkeypatch, capsys):
                  "--work-dir", str(tmp_path / "w")])
     out = capsys.readouterr().out
     assert rc == 0 and "dry run: nothing executed" in out
-    for word in ("[memory] would run", "[layers] would run", "[skew] would run", "[convert] would run",
+    for word in ("[memory] would run", "[layers] would run", "[skew] would run", "[shared] would run", "[decode] would run", "[convert] would run",
                  "--attention-max-kv 32768", "--tp 1,4", "bf16-tp4.json.gz"):
         assert word in out
     assert not (tmp_path / "w").exists()
@@ -178,3 +232,39 @@ def test_variant_reaches_the_converter():
     cmd = P.convert_command(a, "bf16-tp4proj", P.Path("o.json.gz"), None, None)
     assert cmd[cmd.index("--profile-variant") + 1] == "bf16-tp4proj"
     assert "--profile-variant" not in P.convert_command(args(), "bf16", P.Path("o.json.gz"), None, None)
+
+
+def test_the_finer_grid_changes_the_module_and_not_the_fork(tmp_path, monkeypatch):
+    from augur import profile_grid as G
+    core = tmp_path / "profiler" / "core"
+    core.mkdir(parents=True)
+    for d in (core, core.parent):
+        (d / "__init__.py").write_text("")
+    text = """class C:
+    def f(self, limits, args, plan, chunk_vals, n_dec_vals, kv_vals, kv_cap):
+        for n in union_grid(limits.max_num_batched_tokens, args.grid_factor, plan.forward_sizes):
+            pass
+        base_chunks, base_decode = set(chunk_vals), set(n_dec_vals)
+        pure_decode_vals = sorted(base_decode | {n for values in decode_anchors.values() for n in values})
+        # The prefill key axis needs more reach
+        for chunk in chunk_vals:
+            for n_dec in 0 if chunk == 0 else n_dec_vals if chunk in base_chunks else [0]:
+                if 1:
+                    for kv_d in kv_vals:
+                        pass
+"""
+    (core / "categories.py").write_text(text)
+    (core.parent / "__main__.py").write_text("from profiler.core import categories as c\nprint(c.C.f.__code__.co_varnames)")
+    out = subprocess.run([sys.executable, "-m", "augur.profile_grid"], cwd=tmp_path, capture_output=True, text=True,
+                         env=dict(os.environ, PYTHONPATH=os.getcwd()))
+    assert "mixed_decode_vals" in out.stdout, out.stderr
+    assert (core / "categories.py").read_text() == text
+    with pytest.raises(ValueError, match="--grid coarse"):
+        G.finer(text.replace("base_chunks", "chunks"))
+
+
+@needs_fork
+def test_the_finer_grid_fits_the_fork():
+    from augur import profile_grid as G
+    with open(os.path.join(FORK, "profiler", "core", "categories.py")) as f:
+        compile(G.finer(f.read()), "categories.py", "exec")

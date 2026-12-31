@@ -8,16 +8,38 @@ import os
 
 import pytest
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec
 
 from augur.cost import FixedCost
 from augur.sim.engine import EngineSpec, SimEngine
 from augur.sim.kvspec import _cache, layer_kv_specs
+from augur.sim.vllm_compat import LAYER_CONFIGS, spec_of
 from augur.trace.workload import Call
 
 DATA = os.path.join(os.path.dirname(__file__), "data", "kvspec")
 BLOCK, BF16 = 16, 2
 KV_BYTES = 8 << 20
+
+
+def kind(layer) -> str:
+    """How a layer keeps its KV: by its spec's class, or since vLLM 0.36 by the manager it names (and MLA by its spec).
+    Takes a layer of layer_kv_specs or a KV cache group."""
+    if not LAYER_CONFIGS:
+        return type(getattr(layer, "kv_cache_spec", layer)).__name__.removesuffix("Spec")
+    spec = layer_spec(layer)
+    manager = layer.manager_config.manager_cls.__name__
+    return "MLAAttention" if type(spec).__name__ == "MLAAttentionSpec" and manager == "FullAttentionManager" \
+        else manager.removesuffix("Manager")
+
+
+def layer_spec(layer):
+    """The tensor layout of a layer, or of (the first layer of) a group."""
+    if hasattr(layer, "kv_cache_specs"):
+        return next(iter(layer.kv_cache_specs.values()))
+    return layer.kv_cache_spec if hasattr(layer, "kv_cache_spec") else spec_of(layer)
+
+
+def window(layer) -> int:
+    return layer.manager_config.params.sliding_window if LAYER_CONFIGS else layer.sliding_window
 
 
 @pytest.fixture(autouse=True)
@@ -38,14 +60,15 @@ def model_dir(tmp_path, name, **changes):
 
 def vllm_config(path, **args):
     return EngineArgs(model=path, skip_tokenizer_init=True, dtype="bfloat16", max_model_len=2048,
-                      **args).create_engine_config()
+                      block_size=BLOCK, **args).create_engine_config()
 
 
 def test_sliding_window_layers_get_sliding_window_specs(tmp_path):
     specs = layer_kv_specs(vllm_config(model_dir(tmp_path, "sliding")))
     assert sorted(specs) == [f"model.layers.{i}.self_attn.attn" for i in range(4)]
-    for spec in specs.values():
-        assert type(spec) is SlidingWindowSpec and spec.sliding_window == 64
+    for layer in specs.values():
+        assert kind(layer) == "SlidingWindow" and window(layer) == 64
+        spec = spec_of(layer)
         assert (spec.num_kv_heads, spec.head_size, spec.block_size) == (2, 64, BLOCK)
         assert spec.page_size_bytes == 2 * BLOCK * 2 * 64 * BF16  # K and V
 
@@ -53,17 +76,18 @@ def test_sliding_window_layers_get_sliding_window_specs(tmp_path):
 def test_mla_layers_cache_one_latent_vector(tmp_path):
     specs = layer_kv_specs(vllm_config(model_dir(tmp_path, "mla")))
     assert len(specs) == 2
-    for spec in specs.values():
-        assert type(spec) is MLAAttentionSpec
+    for layer in specs.values():
+        assert kind(layer) == "MLAAttention"
+        spec = spec_of(layer)
         assert (spec.num_kv_heads, spec.head_size) == (1, 128 + 64)  # kv_lora_rank + qk_rope_head_dim
         assert spec.page_size_bytes == BLOCK * (128 + 64) * BF16  # no separate K and V
 
 
 def test_mixed_layers_follow_the_config_layer_types(tmp_path):
     specs = layer_kv_specs(vllm_config(model_dir(tmp_path, "mixed")))
-    kinds = [type(specs[f"model.layers.{i}.self_attn.attn"]) for i in range(4)]
-    assert kinds == [SlidingWindowSpec] * 3 + [FullAttentionSpec]
-    assert {spec.page_size_bytes for spec in specs.values()} == {2 * BLOCK * 4 * 64 * BF16}
+    kinds = [kind(specs[f"model.layers.{i}.self_attn.attn"]) for i in range(4)]
+    assert kinds == ["SlidingWindow"] * 3 + ["FullAttention"]
+    assert {spec_of(layer).page_size_bytes for layer in specs.values()} == {2 * BLOCK * 4 * 64 * BF16}
 
 
 def test_a_model_vllm_cannot_build_is_an_error_naming_it(tmp_path, monkeypatch):
@@ -76,7 +100,7 @@ def test_a_model_vllm_cannot_build_is_an_error_naming_it(tmp_path, monkeypatch):
 
 def engine(tmp_path, name, tp=1, **changes):
     spec = EngineSpec(model_dir=model_dir(tmp_path, name, **changes), model_name=f"test/{name}",
-                      kv_cache_bytes=KV_BYTES, max_model_len=2048, max_num_batched_tokens=512, max_num_seqs=8,
+                      kv_cache_bytes=KV_BYTES, block_size=BLOCK, max_model_len=2048, max_num_batched_tokens=512, max_num_seqs=8,
                       tensor_parallel_size=tp)
     return SimEngine(0, spec, FixedCost(base_ns=1_000_000))
 
@@ -88,27 +112,27 @@ def groups(e):
 def test_kv_manager_gets_the_sliding_window_spec(tmp_path):
     e = engine(tmp_path, "sliding")
     (group,) = groups(e)
-    assert type(group.kv_cache_spec) is SlidingWindowSpec and len(group.layer_names) == 4
-    assert e.vllm_config.cache_config.num_gpu_blocks == KV_BYTES // (4 * group.kv_cache_spec.page_size_bytes)
+    assert kind(group) == "SlidingWindow" and len(group.layer_names) == 4
+    assert e.vllm_config.cache_config.num_gpu_blocks == KV_BYTES // (4 * layer_spec(group).page_size_bytes)
 
 
 def test_kv_heads_are_per_tensor_parallel_rank(tmp_path):
     e = engine(tmp_path, "sliding", tp=2)
     (group,) = groups(e)
-    assert group.kv_cache_spec.num_kv_heads == 1
+    assert layer_spec(group).num_kv_heads == 1
     assert e.ctx.kv_block_bytes == 4 * 2 * BLOCK * 1 * 64 * BF16
 
 
 def test_kv_manager_groups_mixed_layers_by_kind(tmp_path):
-    kinds = {type(g.kv_cache_spec) for g in groups(engine(tmp_path, "mixed"))}
-    assert kinds == {FullAttentionSpec, SlidingWindowSpec}
+    kinds = {kind(g) for g in groups(engine(tmp_path, "mixed"))}
+    assert kinds == {"FullAttention", "SlidingWindow"}
 
 
 def test_mla_blocks_are_smaller_so_more_fit(tmp_path):
     e = engine(tmp_path, "mla")
     (group,) = groups(e)
     block_bytes = 2 * BLOCK * (128 + 64) * BF16
-    assert type(group.kv_cache_spec) is MLAAttentionSpec
+    assert kind(group) == "MLAAttention"
     assert e.vllm_config.cache_config.num_gpu_blocks == KV_BYTES // block_bytes
     assert e.ctx.kv_block_bytes == block_bytes
 

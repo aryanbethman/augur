@@ -11,15 +11,13 @@ The drafter is the one the runner in use has (``vllm_config.use_v2_model_runner`
   (``TRITON_INTERPRET=1``), but at ~3 ms per program that is hours per run, so ``v2_drafts`` repeats them in numpy;
   tests/test_token_faithful.py runs the kernels themselves (interpreted) against it.  Against the real
   ShareGPT 300 runs' step logs (sync and async) it reproduces every logged request-step's accepted count.
-* V1 runner: vLLM's CPU ``NgramProposer``, run as is.  It takes the earliest of equal longest matches where the V2
+* V1 runner (gone since 0.36): vLLM's CPU ``NgramProposer``, run as is.  It takes the earliest of equal longest matches where the V2
   kernel takes the latest, and returns fewer than k drafts when it finds none.
 """
 
 from __future__ import annotations
 
 import numpy as np
-
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 _INT32_MAX = (1 << 31) - 1
 
@@ -81,8 +79,11 @@ class NgramDrafter:
     def __init__(self, vllm_config):
         sc = vllm_config.speculative_config
         self.k, self.min_n, self.max_n = sc.num_speculative_tokens, sc.prompt_lookup_min, sc.prompt_lookup_max
-        self.v2 = vllm_config.use_v2_model_runner
-        self.proposer = None if self.v2 else NgramProposer(vllm_config)
+        self.v2 = getattr(vllm_config, "use_v2_model_runner", True)  # the only runner since 0.36
+        self.proposer = None
+        if not self.v2:
+            from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+            self.proposer = NgramProposer(vllm_config)
 
     def propose(self, contexts: list[Context]) -> list[list[int]]:
         """The drafts (k of them, or fewer from the V1 proposer) for each context."""

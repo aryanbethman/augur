@@ -32,7 +32,7 @@ def run_augur(*args, fork=None):
     env = dict(os.environ, VLLM_LOGGING_LEVEL="WARNING", HF_HUB_OFFLINE="1")
     if fork is not None:
         env["AUGUR_FORK"] = fork
-    return subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--model", QWEN, *args],
+    return subprocess.run([sys.executable, "-m", "augur.cli", "--quiet", "--block-size", "16", "--model", QWEN, *args],
                           capture_output=True, text=True, env=env)
 
 
@@ -50,7 +50,7 @@ def test_moe_profiles_are_shipped_and_small():
 
 
 def test_tp1_moe_steps_and_limits():
-    cost = TableCost(TP1)
+    cost = TableCost(TP1, lss_lookup=True)
     step = StepShape(seqs=(SeqWork(1, 100, True), SeqWork(1, 300, True), SeqWork(256, 0, False)))
     assert cost.step_ns(step) == cost.step_ns(step) > 10_000_000
     top = StepShape(seqs=(SeqWork(2048, 0, False),))
@@ -62,13 +62,13 @@ def test_tp1_moe_steps_and_limits():
 
 
 def test_tp2_moe_has_no_block_for_an_empty_step_and_no_token_limit():
-    cost = TableCost(TP2, **cluster_params(TP2_CONFIG))
+    cost = TableCost(TP2, **cluster_params(TP2_CONFIG), lss_lookup=True)
     assert cost.step_ns(StepShape(seqs=(SeqWork(9000, 0, False),))) > cost.step_ns(StepShape(seqs=(SeqWork(2048, 0, False),)))
     assert cost.step_ns(StepShape()) < cost.step_ns(StepShape(padded_tokens=1))  # T = 0: the fork emits no expert row
 
 
 def test_tp4_moe_saving_is_bounded_and_needs_a_block():
-    cost = TableCost(TP4, **cluster_params(TP4_CONFIG))
+    cost = TableCost(TP4, **cluster_params(TP4_CONFIG), lss_lookup=True)
     m = cost._coll["moe_layers"]
     for a in range(0, 120, 7):
         for b in range(0, a + 1, 5):
@@ -139,8 +139,8 @@ def test_dp_rounds_against_the_forks_prices():
     with gzip.open(DP_DATA, "rt") as f:
         d = json.load(f)
     assert len(d["workload"]) == len(d["random"]) == 1000 and len(d["other"]["rounds"]) >= 200
-    assert dp_rounds_mismatching(TableCost(TP1, **d["params"]), d["workload"] + d["random"]) == []
-    assert dp_rounds_mismatching(TableCost(TP1, **d["other"]["params"]), d["other"]["rounds"]) == []
+    assert dp_rounds_mismatching(TableCost(TP1, **d["params"], lss_lookup=True), d["workload"] + d["random"]) == []
+    assert dp_rounds_mismatching(TableCost(TP1, **d["other"]["params"], lss_lookup=True), d["other"]["rounds"]) == []
 
 
 def test_dp_rounds_outside_the_tables_are_refused():
@@ -173,7 +173,7 @@ def test_dp_rounds_live_against_the_fork():
     from augur.cost.convert import shape_to_row
     from augur.cost.llmservingsim import LLMServingSimCost
     ref = LLMServingSimCost(FORK, "RTXPRO6000", QWEN, tp=1, cluster_config=DP_CONFIG, dp=2, ep=2)
-    cost = TableCost(TP1, **cluster_params(DP_CONFIG))
+    cost = TableCost(TP1, **cluster_params(DP_CONFIG), lss_lookup=True)
     rng = random.Random(20261123)
     shapes = [s for s in random_shapes(rng, 400) if 1 <= s.forward_tokens <= 2048]
     rounds = [(shapes[2 * i:2 * i + 2], i % 2) for i in range(60)]
@@ -199,7 +199,7 @@ def test_whole_dp_ep_run_is_identical(tmp_path, sched, extra):
         r = run_augur("--cost", cost, "--hardware", "RTXPRO6000", "--workload", src,
                       *(extra or ["--kv-cache-gb", "56.53"]),
                       "--dp", "2", "--enable-expert-parallel", "--router", "round-robin", "--lss-cluster-config",
-                      DP_CONFIG, "--max-num-seqs", "128", "--max-num-batched-tokens", "2048", sched,
+                      DP_CONFIG, "--max-num-seqs", "128", "--max-num-batched-tokens", "2048", sched, "--lss-loop-compat",
                       "--output", str(out), fork=FORK)
         assert r.returncode == 0, r.stderr[-2000:]
         return out.read_bytes()
@@ -212,7 +212,7 @@ def test_every_token_count_of_the_moe_block_against_the_fork():
     from augur.cost.llmservingsim import LLMServingSimCost
     for tp, path, cfg in ((1, TP1, None), (2, TP2, TP2_CONFIG)):
         ref = LLMServingSimCost(FORK, "RTXPRO6000", QWEN, tp=tp, cluster_config=cfg)
-        mine = TableCost(path, **(cluster_params(cfg) if cfg else {}))
+        mine = TableCost(path, **(cluster_params(cfg) if cfg else {}), lss_lookup=True)
         names = {"moe_gate_routing", "moe_experts"} if tp == 1 else {"expert"}
         rng = random.Random(3)
         counts = list(range(1, 2049)) if tp == 1 else list(range(1, 2100)) + rng.sample(range(2100, 60000), 150)
@@ -224,7 +224,7 @@ def test_every_token_count_of_the_moe_block_against_the_fork():
 def test_live_against_fork_tp1():
     from augur.cost.llmservingsim import LLMServingSimCost
     ref = LLMServingSimCost(FORK, "RTXPRO6000", QWEN)
-    cost = TableCost(TP1)
+    cost = TableCost(TP1, lss_lookup=True)
     checked = 0
     for s in random_shapes(random.Random(8675309), 2500):
         try:
@@ -243,7 +243,7 @@ def test_live_against_fork_tp2():
     """120 fresh random shapes at TP2 (about 110 ASTRA-Sim runs)."""
     from augur.cost.llmservingsim import LLMServingSimCost
     ref = LLMServingSimCost(FORK, "RTXPRO6000", QWEN, tp=2, cluster_config=TP2_CONFIG)
-    cost = TableCost(TP2, **cluster_params(TP2_CONFIG))
+    cost = TableCost(TP2, **cluster_params(TP2_CONFIG), lss_lookup=True)
     shapes = list(random_shapes(random.Random(20261121), 120))
     assert [(s, ref.step_ns(s), cost.step_ns(s)) for s in shapes if ref.step_ns(s) != cost.step_ns(s)] == []
 
@@ -255,7 +255,7 @@ from augur.cost.llmservingsim import LLMServingSimCost
 from augur.cost.tables import TableCost
 fork, path, cfg, qwen = sys.argv[1:5]
 ref = LLMServingSimCost(fork, "RTXPRO6000", qwen, tp=4, cluster_config=cfg, profile_variant="bf16-tp4proj")
-cost = TableCost(path, **cluster_params(cfg))
+cost = TableCost(path, **cluster_params(cfg), lss_lookup=True)
 rng = random.Random(3)
 counts = list(range(1, 2100)) + rng.sample(range(2100, 60000), 150)
 bad = [t for t in counts if _moe_prices(ref, t, {"expert"}) != {"expert": cost._moe_ns("expert", t)}]

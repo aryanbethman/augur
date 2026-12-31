@@ -141,7 +141,7 @@ def test_cli_prices_a_run(tmp_path, workload):
     env = dict(os.environ, VLLM_LOGGING_LEVEL="WARNING")
     out = tmp_path / "r.csv"
     cmd = [sys.executable, "-m", "augur.cli", "--model", "Qwen/Qwen3-1.7B", "--cost", "roofline", "--hardware",
-           "RTX4060Ti", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+           "RTX4060Ti", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
            "--max-num-batched-tokens", "512", "--no-recorded-outputs", "--no-async-scheduling", "--quiet",
            "--workload", workload, "--output", str(out)]
     subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -151,7 +151,7 @@ def test_cli_prices_a_run(tmp_path, workload):
     assert bad.returncode == 2 and "--peak-tflops" in bad.stderr
 
 
-REGRESSION = {"qwen_decode": 32562790, "qwen_prefill": 112842250, "moe_mixed": 49811965}
+REGRESSION = {"qwen_decode": 34772269, "qwen_prefill": 108476168, "moe_mixed": 49389019}
 
 
 def test_pricing_distinct_steps_holds_no_memory_per_step(configs):

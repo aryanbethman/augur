@@ -97,6 +97,13 @@ def test_a_sync_load_holds_the_step_and_finishes_no_request():
     assert done(out) == (set(), {1})
 
 
+def test_a_logged_completion_counts_even_before_the_step_it_queues_behind_is_over():
+    # async scheduling: the next step is scheduled, and polls, while this one's forward still runs (to 10 ms)
+    w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 6 * MS})
+    assert done(step(w, meta(loads={1: load("a", 2)}), now=0, gpu_ns=10 * MS)[0]) == (set(), set())
+    assert done(step(w, meta(), now=6 * MS)[0]) == ({"a"}, {1})
+
+
 def test_replayed_completion_times_override_the_link():
     w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 5 * MS})
     step(w, meta(loads={1: load("a", 2)}), now=0)
@@ -108,9 +115,9 @@ def test_a_replayed_job_the_real_worker_reported_in_its_own_step_is_reported_the
     # vLLM polls after its CPU has launched the step's copies; for a large load that can outlast the forward and
     # the copy, so the real worker reported job 1 in the step that issued it (a sync run on the RTX 4060 Ti)
     same = {1}
-    w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 0, 2: 10 * MS}, replay_same_step=lambda j: j in same)
+    w = SimOffloadWorker(LINK, BLOCK_BYTES, replay_done_ns={1: 0, 2: 20 * MS}, replay_same_step=lambda j: j in same)
     assert done(step(w, meta(loads={1: load("a", 2)}), now=0, gpu_ns=10 * MS)[0]) == ({"a"}, {1})
-    # a job the real worker reported later keeps its logged time, behind this step's forward
+    # one it reported in the next step, which starts when this forward ends
     step(w, meta(loads={2: load("b", 2)}), now=10 * MS, gpu_ns=10 * MS)
     assert w.next_end() == 20 * MS
 
@@ -126,7 +133,7 @@ def test_reports_bytes_and_time_moved():
 # ---- whole runs -----------------------------------------------------------------
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "400", "--max-num-seqs", "16", "--max-model-len", "4096",
+        "--block-size", "16", "--num-gpu-blocks", "400", "--max-num-seqs", "16", "--max-model-len", "4096",
         "--max-num-batched-tokens", "1024", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 N_SESSIONS, N_TURNS = 10, 5
@@ -260,3 +267,31 @@ def test_a_replay_reuses_the_request_ids_the_logged_engine_used(tmp_path, sessio
     rep = next(tmp_path.glob("rep.*.jsonl"))
     added = {json.loads(line)["rid"] for line in open(rep) if '"ev":"add"' in line}
     assert added == set(new.values())
+
+
+@pytest.mark.parametrize("at_step_end", [True, False])
+@pytest.mark.parametrize("sched", ["--no-async-scheduling", "--async-scheduling"])
+def test_a_copy_is_reported_by_the_step_it_ends_in_or_by_the_next(monkeypatch, tmp_path, sessions, sched, at_step_end):
+    """vLLM 0.36 adds the copies that finished while the GPU ran a step to that step's output; 0.33 polls once, at the
+    step's launch. Either rule must hold for every copy of a run, whichever vLLM is installed."""
+    from augur import cli
+    ends = {}
+    post = SimOffloadWorker.post_forward
+
+    def watch(self, m, forward_end_ns, poll_ns):
+        ends.update({jid: self._times(t)[1] for jid, t in self._inflight.items()})
+        out = post(self, m, forward_end_ns=forward_end_ns, poll_ns=poll_ns)
+        ends.update({jid: self._times(t)[1] for jid, t in self._inflight.items()})
+        return out
+    monkeypatch.setattr(SimOffloadWorker, "post_forward", watch)
+    monkeypatch.setattr(SimOffloadWorker, "polls_at_step_end", at_step_end)
+    assert cli.main([*BASE, sched, "--kv-offload-gib", "1", "--workload", str(sessions), "--output", str(tmp_path / "o.csv"),
+                     "--step-log-vllm", str(tmp_path / "log")]) == 0
+    events = [json.loads(line) for line in open(next(tmp_path.glob("log.*.jsonl")))]
+    start = {e["k"]: e["t"] for e in events if e["ev"] == "sched" and e["tok"]}
+    reported = [(e, j) for e in events if e["ev"] == "upd" and e["k"] in start for j in e.get("jobs", ())]
+    assert len(reported) > 5
+    for e, j in reported:
+        assert ends[j] <= (e["t"] if at_step_end else start[e["k"]])
+    during = sum(ends[j] > start[e["k"]] for e, j in reported)
+    assert during > 0 if at_step_end else during == 0

@@ -10,7 +10,7 @@ two runs of the same requests, so total = (1) + (2) + (3) exactly.
              every step takes its logged duration, so decisions are the real ones (checked below)
     retimed  the logged schedule (same batches, same order) priced by augur: its step prices
              (augur.verify.stepcheck) and CPU terms (--step-cpu-us, --step-cpu-per-request-us,
-             --spec-us-per-request, --step-time-scale). No decision is taken. Flat requests and a session's first call
+             --spec-us-per-draft-token, --step-time-scale). No decision is taken. Flat requests and a session's first call
              reach the engine when the log says; a session's later calls where augur's normal run puts them.
     arrivals augur's normal run (its own decisions and prices) of the trace with each flat request and each session's
              first call sent so that it reaches the engine when the log says
@@ -61,6 +61,7 @@ Arguments it does not know go to augur, for every run of it; sync or async sched
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import csv
 import glob
@@ -142,7 +143,7 @@ class Timing:
     """augur's per-run timing terms (ns), from its own options."""
     cpu_ns: int
     cpu_per_request_ns: int
-    spec_ns_per_request: int
+    spec_ns_per_draft_token: int
     step_time_scale: float
     frontend_ns: int
     frontend_ns_per_token: float
@@ -151,14 +152,32 @@ class Timing:
 
 
 def timing(a: argparse.Namespace) -> Timing:
-    return Timing(int(a.step_cpu_us * 1e3), int(a.step_cpu_per_request_us * 1e3), int(a.spec_us_per_request * 1e3),
+    return Timing(int(a.step_cpu_us * 1e3), int(a.step_cpu_per_request_us * 1e3), int(a.spec_us_per_draft_token * 1e3),
                   a.step_time_scale, int(a.frontend_latency_ms * 1e6), a.frontend_us_per_token * 1e3,
                   int(a.delivery_latency_ms * 1e6), parse_class_scales(a.step_class_scales))
 
 
 def frontend_ns(t: Timing, info: CallInfo) -> int:
-    """Time from a client sending a call to the engine receiving it (the coordinator's own formula)."""
+    """Time from a client sending a call to the engine receiving it (the coordinator's own formula), when no call sent
+    before it is still on its way (``Intake``)."""
     return t.frontend_ns + int(t.frontend_ns_per_token * info.n_in)
+
+
+class Intake:
+    """The API server's line, as in the coordinator: a call reaches the engine no earlier than those sent before it."""
+
+    def __init__(self, t: Timing, calls: dict[str, CallInfo]):
+        self.sent: list[tuple[int, int]] = []  # (sent, sent + its own front-end time), by send time
+        self.longest = max((frontend_ns(t, c) for c in calls.values()), default=0)
+
+    def add(self, sent: int, own: int) -> None:
+        bisect.insort(self.sent, (sent, sent + own))
+
+    def arrival(self, sent: int, own: int) -> int:
+        at, i = sent + own, bisect.bisect_left(self.sent, (sent, 0)) - 1
+        while i >= 0 and self.sent[i][0] >= sent - self.longest:
+            at, i = max(at, self.sent[i][1]), i - 1
+        return at
 
 
 def engine_arrivals(events: list[dict]) -> dict[str, int]:
@@ -253,6 +272,9 @@ def retime(events: list[dict], priced: list, calls: dict[str, CallInfo], t: Timi
     # When each call is sent: flat requests and a session's first call a front end before the log's arrival; a
     # session's later calls once the previous one is delivered and its tool wait is over.
     client = {c: a - frontend_ns(t, calls[c]) for c, a in added.items() if calls[c].index == 0}
+    intake = Intake(t, calls)
+    for c, sent in client.items():
+        intake.add(sent, frontend_ns(t, calls[c]))
     tokens: dict[str, list[int]] = {}
     done: dict[str, int] = {}
     seen: set[str] = set()
@@ -262,7 +284,7 @@ def retime(events: list[dict], priced: list, calls: dict[str, CallInfo], t: Timi
         seen.update(new)
         if any(c not in client for c in new):
             raise ValueError(f"step {s['k']}: a call is scheduled before the call that releases it finished")
-        arrive = {c: client[c] + frontend_ns(t, calls[c]) for c in new}
+        arrive = {c: added[c] if calls[c].index == 0 else intake.arrival(client[c], frontend_ns(t, calls[c])) for c in new}
         after = ends[dep[i]] if dep[i] >= 0 else 0
         start = max([after, *arrive.values()])
         if start > after:
@@ -274,7 +296,7 @@ def retime(events: list[dict], priced: list, calls: dict[str, CallInfo], t: Timi
                 late.requests += len(wait)
                 late.delay_ns += start - after
         seqs = p.shape.seqs
-        gpu = adjust_gpu_ns(p.predicted_ns, p.shape, t.step_time_scale, t.class_scales, t.spec_ns_per_request)
+        gpu = adjust_gpu_ns(p.predicted_ns, p.shape, t.step_time_scale, t.class_scales, t.spec_ns_per_draft_token)
         launch = max(start + t.cpu_ns + t.cpu_per_request_ns * len(seqs), gpu_free)
         gpu_free = launch + gpu
         ends.append(gpu_free)
@@ -286,6 +308,7 @@ def retime(events: list[dict], priced: list, calls: dict[str, CallInfo], t: Timi
             nxt = f"{calls[c].session}#{calls[c].index + 1}"
             if calls[c].session is not None and nxt in calls:
                 client[nxt] = done[c] + calls[c].tool_wait_ns
+                intake.add(client[nxt], frontend_ns(t, calls[nxt]))
     out = {}
     for c, end in done.items():
         tt = tokens[c]

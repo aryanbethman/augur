@@ -88,7 +88,7 @@ CASES = [
 def test_matches_llmservingsim(tmp_path, swe_fullids, name, ref, args, identical, calls):
     out = tmp_path / f"{name}.csv"
     args = [a.replace("{swe}", swe_fullids) for a in args]
-    subprocess.run([sys.executable, "-m", "augur.cli", "--cost", "llmservingsim", "--hardware", "RTXPRO6000",
+    subprocess.run([sys.executable, "-m", "augur.cli", "--block-size", "16", "--cost", "llmservingsim", "--hardware", "RTXPRO6000",
                     "--max-num-seqs", "128", "--max-num-batched-tokens", "2048", "--step-cpu-us", "0",
                     "--frontend-latency-ms", "0", "--frontend-us-per-token", "0", "--delivery-latency-ms", "0", "--quiet", *args,
                     "--output", str(out)],

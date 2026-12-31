@@ -18,7 +18,7 @@ from augur.trace.workload import Workload
 
 MODEL = "Qwen/Qwen3-1.7B"
 SCHEDULING = {"sync": "--no-async-scheduling", "async": "--async-scheduling"}
-PD = ["--model", MODEL, "--cost", "fixed", "--prefill-engines", "2", "--decode-engines", "2", "--num-gpu-blocks", "2000",
+PD = ["--model", MODEL, "--cost", "fixed", "--prefill-engines", "2", "--decode-engines", "2", "--block-size", "16", "--num-gpu-blocks", "2000",
       "--max-num-seqs", "16", "--max-model-len", "8192", "--max-num-batched-tokens", "512", "--fixed-step-ms", "8",
       "--no-recorded-outputs", "--step-cpu-us", "0", "--quiet", "--num-entries", "20"]
 
@@ -49,6 +49,23 @@ def test_pd_pulls_sharing_a_decode_link_take_longer(tmp_path, workload):
     assert sum(int(r["latency"]) for r in shared) > sum(int(r["latency"]) for r in alone)
 
 
+@pytest.mark.parametrize("mode", SCHEDULING)
+def test_a_pull_is_heard_of_when_the_step_it_ends_in_does(monkeypatch, tmp_path, workload, mode):
+    """vLLM 0.36 hands the scheduler the pulls that ended during a step with that step's output, 0.33 with the next's."""
+    from augur import cli
+    from augur.sim import coordinator
+    mean = {}
+    for at_step_end in (True, False):
+        monkeypatch.setattr(coordinator, "POLLS_AT_STEP_END", at_step_end)
+        out = tmp_path / f"{at_step_end}.csv"
+        assert cli.main([*PD, "--workload", workload, "--output", str(out), SCHEDULING[mode], "--pd-link-bw", "2"]) == 0
+        with open(out) as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 20
+        mean[at_step_end] = sum(int(r["TTFT"]) for r in rows) / len(rows)
+    assert mean[True] < mean[False] < mean[True] + 40e6  # sooner, by a step or two
+
+
 # vLLM runs data parallel in one engine per rank for MoE models only.
 MOE_MODEL = "Qwen/Qwen3-30B-A3B"
 MOE_CONFIG = {"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "hidden_size": 2048,
@@ -69,7 +86,7 @@ def dp_run(tmp_path, workload, async_scheduling, cpu_ns=0):
     config = tmp_path / "moe.json"
     config.write_text(json.dumps(MOE_CONFIG))
     spec = EngineSpec(model_dir=model_dir("", MOE_MODEL, str(tmp_path), str(config)), model_name=MOE_MODEL,
-                      kv_cache_bytes=1 << 30, max_model_len=8192, max_num_batched_tokens=512, max_num_seqs=16, num_gpu_blocks=600,
+                      kv_cache_bytes=1 << 30, max_model_len=8192, max_num_batched_tokens=512, max_num_seqs=16, block_size=16, num_gpu_blocks=600,
                       async_scheduling=async_scheduling, data_parallel_size=2)
     cost = RoundCost(base_ns=8_000_000)
     engines = [SimEngine(i, dataclasses.replace(spec, data_parallel_rank=i), cost) for i in range(2)]
@@ -137,7 +154,7 @@ def test_pd_engines_keep_no_recorded_ids_once_calls_finish(tmp_path):
                                 "input_tok_ids": list(range(i * 100, i * 100 + 64)), "output_tok_ids": [7, 8, 9, 10]})
                     + "\n")
     spec = EngineSpec(model_dir=model_dir("", MODEL, str(tmp_path), None), model_name=MODEL, kv_cache_bytes=1 << 30,
-                      max_model_len=8192, max_num_batched_tokens=512, max_num_seqs=16, num_gpu_blocks=600)
+                      max_model_len=8192, max_num_batched_tokens=512, max_num_seqs=16, block_size=16, num_gpu_blocks=600)
     engines = [SimEngine(i, dataclasses.replace(spec, kv_role=r), FixedCost(base_ns=8_000_000))
                for i, r in enumerate(["kv_producer", "kv_consumer"])]
     coord = Coordinator(engines, make_router("round-robin"), Workload(str(path)),

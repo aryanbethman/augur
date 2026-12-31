@@ -1,4 +1,4 @@
-"""CPU-tier eviction policies for vLLM 0.33's OffloadingConnector, written as an out-of-tree plugin.
+"""CPU-tier eviction policies for vLLM's (0.33 to 0.36) OffloadingConnector, written as an out-of-tree plugin.
 
 vLLM resolves the CPU tier's eviction policy by name (vllm/v1/kv_offload/cpu/policies/factory.py), importing it
 from ``cache_policy_module_path`` when it is not built in. Nothing in vLLM is patched. The same file loads in a real
@@ -47,7 +47,6 @@ def session_of(req_id: str) -> str:
 
 @dataclass(slots=True)
 class _Req:
-    owner: object
     session: str
     clock: int  # this request's recency rank until it finishes
     finished: bool = False
@@ -68,6 +67,7 @@ class _RankedPolicy(CachePolicy):
         self._evictable: set[OffloadKey] = set()
         self._heap: list[tuple[tuple, OffloadKey]] = []
         self._clock = 0
+        self._requests: dict[str, _Req] = {}  # by id, finished ones too: vLLM may report one more than once
 
     # -- what a subclass decides ------------------------------------------------------------------
     def priority(self, key: OffloadKey) -> tuple:
@@ -81,11 +81,10 @@ class _RankedPolicy(CachePolicy):
 
     # -- bookkeeping ------------------------------------------------------------------------------
     def _request(self, ctx: ReqContext) -> _Req:
-        st = ctx.get_state(_Req)
-        if st is None or st.owner is not self:
+        st = self._requests.get(ctx.req_id)
+        if st is None:
             self._clock += 1
-            st = _Req(self, session_of(ctx.req_id), self._clock)
-            ctx.set_state(st)
+            st = self._requests[ctx.req_id] = _Req(session_of(ctx.req_id), self._clock)
             self.request_started(st.session)
         return st
 

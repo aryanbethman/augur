@@ -47,7 +47,7 @@ SRC = os.environ.get("AUGUR_FORK", f"{HOME}/llmss-vllm-sim-20261114") + "/worklo
 BASE_FILES = {"sharegpt": "sharegpt-qwen3-32b-300-sps10.jsonl", "swe": "swe-bench-qwen3-30b-a3b-50-sps0.2.jsonl"}
 # engine settings per kind: the real runs' (block counts of out/baselines/sharegpt300 and swe50)
 ENGINE = {"sharegpt": dict(max_model_len=8192, blocks=5334), "swe": dict(max_model_len=24576, blocks=5480)}
-FRONT_S, FRONT_PER_TOKEN_S, DELIVERY_S = 3.4e-3, 3e-6, 8e-3  # augur's default front end and delivery, which BLIS lacks
+FRONT_S, FRONT_PER_TOKEN_S, DELIVERY_S = 1.5e-3, 0.23e-6, 2e-3  # augur's default front end and delivery, which BLIS lacks
 SEQS, BATCHED = 128, 2048
 # default load per GPU: the real runs' rates (sharegpt300 10 req/s, swe50 0.2 sessions/s) and the entries per GPU
 PER_GPU = {"sharegpt": 100, "swe": 12}
@@ -133,7 +133,7 @@ def gen(a) -> int:
     with open(os.path.join(a.out, "scen", "scenario.yaml"), "w") as f:
         f.write(f"""kind: Scenario
 name: speed
-engine: {{kind: vllm, version: "0.33.0"}}
+engine: {{kind: vllm{'' if os.path.isdir(f"{BASE}/inference-sim/engines/vllm") else ', version: "0.33.0"'}}}
 model: qwen3-14b
 coefficients: [cost-model-primitives, cost-model-collectives, cost-model-attention, cost-model-recurrent, cost-model-memory]
 cluster:
@@ -154,14 +154,14 @@ pools:
       max_model_len: {e['max_model_len']}
       gpu_memory_utilization: 0.85
       async_scheduling: false
-      enable_prefix_caching: false
+      enable_prefix_caching: {str(a.prefix_caching).lower()}
 router:
   endpoint_picker_config: round-robin.yaml
 """)
     cfg = subprocess.run([f"{BASE}/inference-sim/blis", "router-configs", "--file", "round-robin.yaml"],
                          capture_output=True, text=True, check=True).stdout
     open(os.path.join(a.out, "scen", "round-robin.yaml"), "w").write(cfg)
-    json.dump(dict(kind=kind, gpus=n, per_gpu=per, rate=rate, seed=a.seed, entries=len(entries), calls=calls,
+    json.dump(dict(kind=kind, gpus=n, per_gpu=per, rate=rate, seed=a.seed, entries=len(entries), calls=calls, prefix_caching=a.prefix_caching,
                    last_arrival_ns=entries[-1]["arrival_time_ns"], **e), open(os.path.join(a.out, "meta.json"), "w"))
     print(f"{kind} {n} GPUs: {len(entries)} entries, {calls} calls, {os.path.getsize(os.path.join(a.out, 'wl.jsonl')) >> 10} KiB")
     return 0
@@ -231,10 +231,22 @@ def _cmd(sim: str, out: str, m: dict, startup: bool = False, count: bool = False
         c = [PY, os.path.abspath(__file__), "child", f"{out}/augur_extra.json", str(m.get("last_arrival_ns", 1 << 62)), "--model", "Qwen/Qwen3-1.7B", "--hardware", "RTX4060Ti", "--cost", "tables",
              "--engines", str(n), "--router", "round-robin", "--num-gpu-blocks", str(m["blocks"]),
              "--max-num-seqs", str(SEQS), "--max-num-batched-tokens", str(BATCHED), "--max-model-len",
-             str(m["max_model_len"]), "--no-prefix-caching", "--no-async-scheduling", "--step-cpu-us", "2000",
+             str(m["max_model_len"]), "--no-async-scheduling", "--step-cpu-us", "2000",
              "--no-recorded-outputs", "--filler-vocab", "150000", "--quiet", "--workload", f"{out}/wl.jsonl",
              "--output", "/dev/null"] + (["--num-entries", "1"] if startup else []) + (["--workers", str(workers)] if workers > 1 else [])  # the request CSV is ~7 KB a call
+        c += ["--growing-sessions"] if m.get("prefix_caching") else ["--no-prefix-caching"]
         return c, {"VLLM_LOGGING_LEVEL": "ERROR", "PYTHONPATH": os.getcwd()}, f"{out}/augur.csv"
+    if sim == "lss":  # LLMServingSim: n one-GPU instances of the same profile and KV size, no prefix caching (it would need token ids)
+        fork, cfg = os.path.dirname(SRC), json.load(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lss_4060.json")))
+        node = cfg["nodes"][0]
+        node["num_instances"], node["instances"] = n, node["instances"] * n
+        json.dump(cfg, open(f"{out}/lss.json", "w"))
+        rel = lambda f: os.path.relpath(f"{out}/{f}", fork)  # noqa: E731 - it resolves paths against its own root
+        util = round(0.85 - (91888 - m["blocks"] * 16) / 149818, 4)  # as scripts/lss_compare.sh
+        return (["env", "-C", fork, PY, "-m", "serving", "--cluster-config", f"{out}/lss.json", "--dataset", rel("wl.jsonl"), "--output", rel("lss.csv"),
+                 "--max-num-seqs", str(SEQS), "--max-num-batched-tokens", str(BATCHED), "--block-size", "16", "--npu-memory-utilization", str(util),
+                 "--no-async-scheduling", "--no-enable-prefix-caching", "--request-routing-policy", "RR"],
+                {"PYTHONPATH": f"{HOME}/llmss-shared-templates-upstream-20261112/.benchmark-python"}, f"{out}/lss.csv")
     # blis: the plain patched binary (its own latency model); blis-pipe: a build whose engines share one pricer process
     # (blis-ext starts one per engine, 1.2 GB each) and that counts steps (BLIS_STEP_COUNT_FILE)
     c = [SHARED if sim == "blis-pipe" or count else f"{BASE}/inference-sim/blis-ext", "replay", "--scenarios", f"{out}/scen", "--scenario", "scenario.yaml",
@@ -317,6 +329,7 @@ def run(a) -> int:
         r["steps"], r["sim_s"] = s.get("steps"), s.get("sim_seconds")
         r["augur_wall_s"] = s.get("wall_s")
         r["done"] = s.get("calls")
+        r["prefix_hit_rate"] = s.get("prefix_hit_rate")
         x = json.load(open(os.path.join(a.out, "augur_extra.json")))
         if x["engines"]:  # not with workers: their engines are not in this process
             es = [e for e in x["engines"] if e[1]]
@@ -329,6 +342,9 @@ def run(a) -> int:
         if not a.startup and a.workers == 1:  # with workers the loop's CPU is not the main process's alone
             r["startup_cpu_s"], r["steady_cpu_s"] = x["loop_start"], x["loop_end"] - x["loop_start"]
             r["steady_steps_per_cpu_s"] = r["steps"] / r["steady_cpu_s"]
+    elif a.sim == "lss":
+        with open(res) as f:
+            r["done"] = sum(1 for _ in f) - 1
     else:
         d = json.load(open(res))
         r["sim_s"] = d["window"]["duration_s"]
@@ -501,9 +517,10 @@ def main(argv=None) -> int:
     g.add_argument("--per-gpu", type=int, default=None, help=f"calls (sharegpt) or sessions (swe) per GPU; default {PER_GPU}")
     g.add_argument("--rate", type=float, default=None, help=f"arrivals per GPU per second; default {RATE}")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--prefix-caching", action="store_true", help="on in augur and BLIS (a session's call continues the one before)")
     r = sub.add_parser("run")
     r.add_argument("out")
-    r.add_argument("--sim", choices=("augur", "blis", "blis-pipe"), required=True)
+    r.add_argument("--sim", choices=("augur", "blis", "blis-pipe", "lss"), required=True)
     r.add_argument("--cores", default="4,5")
     r.add_argument("--rep", type=int, default=0)
     r.add_argument("--workers", type=int, default=1, help="augur: --workers N (give --cores 0-18 to use every core)")

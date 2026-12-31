@@ -7,12 +7,13 @@ Same small configuration as test_step_time_scale.py, on the synthetic workload (
 
 import ast
 import csv
+import json
 import os
 import subprocess
 import sys
 
 BASE = ["--model", "Qwen/Qwen3-1.7B", "--cost", "fixed",
-        "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+        "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
         "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-recorded-outputs", "--no-async-scheduling", "--step-cpu-us", "0", "--quiet"]
 
@@ -67,3 +68,15 @@ def test_delivery_shifts_every_call_by_exactly_the_delay(tmp_path, workload):
     assert ints(deliv, "latency") == [x + 8_000_000 for x in ints(base, "latency")]
     assert ints(deliv, "end_time") == [x + 8_000_000 for x in ints(base, "end_time")]
     assert itls(deliv) == itls(base)
+
+
+def test_a_short_prompt_does_not_overtake_a_long_one_sent_with_it(tmp_path):
+    wl = tmp_path / "pair.jsonl"
+    wl.write_text("".join(json.dumps({"input_toks": n, "output_toks": 4, "arrival_time_ns": 10**9}) + "\n" for n in (2000, 40)))
+    out = tmp_path / "pair.csv"
+    subprocess.run([sys.executable, "-m", "augur.cli", *BASE, "--workload", str(wl), "--filler-vocab", "150000", "--output", str(out),
+                    "--frontend-latency-ms", "3", "--frontend-us-per-token", "3", "--delivery-latency-ms", "0"],
+                   check=True, env=dict(os.environ, VLLM_LOGGING_LEVEL="WARNING"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(out) as f:
+        long, short = ints(sorted(csv.DictReader(f), key=lambda r: int(r["request id"])), "TTFT")
+    assert long <= short  # first come, first served; before, the 40-token prompt was handed over 6 ms earlier

@@ -37,6 +37,10 @@ import numpy as np
 from augur.trace.metrics import ensure_parent_dir
 
 
+# Client send to engine for text prompts of 256 to 4,096 tokens (scripts/frontend_intake.sh, vLLM 0.33, i7-12700)
+TEXT_FRONTEND = ["--frontend-latency-ms", "2.8", "--frontend-us-per-token", "1.8"]
+
+
 def _arrival_offsets(requests, args) -> list[float]:
     """vLLM's own get_request arrival schedule, on a fake clock (no sleeping)."""
     from vllm.benchmarks import serve
@@ -76,7 +80,8 @@ def _run(args, augur_args, trace, requests, offsets, tokenizer, scale):
     t0 = time.perf_counter()
     with contextlib.redirect_stdout(io.StringIO()):  # augur's own summary; vLLM's report follows
         rc = augur_main(["--model", args.model, "--workload", trace, "--output", out_csv, "--quiet",
-                         "--step-time-scale", repr(scale)] + augur_args)
+                         "--step-time-scale", repr(scale)]
+                        + (["--max-concurrency", str(args.max_concurrency)] if args.max_concurrency else []) + augur_args)
     wall = time.perf_counter() - t0
     if rc:
         return rc
@@ -89,7 +94,13 @@ def _run(args, augur_args, trace, requests, offsets, tokenizer, scale):
     for i, r in enumerate(requests):
         row = by_id.get(i)
         o = RequestFuncOutput(prompt_len=r.prompt_len, start_time=offsets[i])
-        if row is not None:
+        if row is not None and args.max_concurrency:  # sent when the client had a slot, not when it was due
+            o.start_time = int(row["arrival"]) / 1e9
+            o.client_queue_time = o.start_time - offsets[i]
+        if row is not None and row.get("cancelled") == "1":
+            o.error = "client timeout (--request-timeout-s)"
+            end = max(end, int(row["end_time"]) / 1e9)
+        elif row is not None:
             itl = [x / 1e9 for x in json.loads(row["ITL"])]
             o.success, o.output_tokens = True, int(row["output"])
             o.ttft, o.itl, o.latency = int(row["TTFT"]) / 1e9, itl, int(row["latency"]) / 1e9
@@ -135,9 +146,8 @@ def main(argv=None) -> int:
     p.add_argument("--step-time-scale", type=float, default=1.0,
                    help="augur's --step-time-scale: multiplies every GPU step time (applied to all sensitivity runs)")
     args, augur_args = p.parse_known_args(argv)
-    if args.max_concurrency is not None:
-        print("augur bench: --max-concurrency is not modeled: requests arrive on the --request-rate schedule alone",
-              file=sys.stderr)
+    if args.max_concurrency is not None and args.max_concurrency <= 0:
+        print("augur bench: --max-concurrency must be positive", file=sys.stderr)
         return 2
     if not args.ignore_eos:
         print("augur bench: outputs always run to their requested length (as with --ignore-eos)", file=sys.stderr)
@@ -155,8 +165,8 @@ def main(argv=None) -> int:
     requests = get_samples(args, tokenizer)
     offsets = _arrival_offsets(requests, args)
 
-    if "--cost" not in augur_args:
-        augur_args = ["--cost", "auto"] + augur_args
+    # The server tokenizes a benchmark's text prompts; augur's own defaults are for token ids. Flags given later win.
+    augur_args = ["--cost", "auto", *TEXT_FRONTEND, *augur_args]
     base = args.step_time_scale
     f = args.sensitivity / 100
     scales = [base * (1 - f), base, base * (1 + f)] if f > 0 else [base]
@@ -180,7 +190,12 @@ def main(argv=None) -> int:
     wall = sum(r[2] for r in runs)
 
     print("{s:{c}^60}".format(s=" augur Benchmark Result ", c="="))
-    rows = [("Successful requests:", metrics.completed), ("Benchmark duration (s):", f"{end:.2f}"),
+    rows = [("Successful requests:", metrics.completed)]
+    if len(requests) > metrics.completed:
+        rows.append(("Failed requests:", len(requests) - metrics.completed))
+    if args.max_concurrency:
+        rows.append(("Maximum request concurrency:", args.max_concurrency))
+    rows += [("Benchmark duration (s):", f"{end:.2f}"),
             ("Total input tokens:", metrics.total_input), ("Total generated tokens:", metrics.total_output),
             ("Request throughput (req/s):", f"{metrics.request_throughput:.2f}"),
             ("Output token throughput (tok/s):", f"{metrics.output_throughput:.2f}"),
@@ -215,7 +230,7 @@ def main(argv=None) -> int:
 
     if args.save_result:
         result = {"backend": "augur", "model_id": args.model, "num_prompts": args.num_prompts,
-                  "request_rate": args.request_rate, "burstiness": args.burstiness, "duration": end,
+                  "request_rate": args.request_rate, "max_concurrency": args.max_concurrency, "burstiness": args.burstiness, "duration": end,
                   "augur_wall_s": wall, "augur_args": augur_args}
         if sens:
             result["sensitivity"] = sens

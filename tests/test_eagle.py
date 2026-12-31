@@ -19,7 +19,7 @@ from augur.sim import draft as D
 from augur.verify.replay import compare
 
 LLAMA = "meta-llama/Llama-3.1-8B"
-BASE = ["--model", LLAMA, "--cost", "fixed", "--num-gpu-blocks", "600", "--max-model-len", "8192", "--max-num-seqs", "16",
+BASE = ["--model", LLAMA, "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-model-len", "8192", "--max-num-seqs", "16",
         "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--fixed-per-token-us", "15",
         "--no-recorded-outputs", "--step-cpu-us", "0", "--quiet"]
 TINY_MTP = {"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3", "vocab_size": 129280,
@@ -68,7 +68,7 @@ def test_kv_cache_holds_the_draft_layers(workload):
 def test_mtp_runs_for_a_model_that_defines_mtp_layers(workload, tmp_path):
     cfg = tmp_path / "ds.json"
     cfg.write_text(json.dumps(TINY_MTP))
-    base = ["--model", "test/tiny-ds", "--model-config", str(cfg), "--cost", "fixed", "--num-gpu-blocks", "600",
+    base = ["--model", "test/tiny-ds", "--model-config", str(cfg), "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600",
             "--max-model-len", "4096", "--max-num-seqs", "16", "--max-num-batched-tokens", "512", "--fixed-step-ms", "8",
             "--no-recorded-outputs", "--step-cpu-us", "0", "--quiet"]
     plain = augur(workload, "--no-async-scheduling", base=base)

@@ -9,11 +9,14 @@ stage from its CSVs):
   check    the GPU (nvidia-smi), vLLM, the fork, and the model's config.json (taken from the local Hugging Face
            cache; nothing is downloaded unless --allow-download)
   memory   vLLM's memory accounting for the model on this GPU (weights, non-torch, peak activation, CUDA graphs,
-           KV cache) from a short dummy-weight startup; needs N visible GPUs at TP N, else it is skipped.  Cheap,
+           KV cache) from two short dummy-weight startups (the first one compiles); needs N visible GPUs at TP N, else it is skipped.  Cheap,
            so it comes first: it also shows that the GPU, vLLM and the config work
   layers   the fork's profiler, dense / per-sequence / attention tables for TP 1 and N, over a grid that reaches
            --max-kv tokens of KV and --max-batch-tokens tokens per step (skew excluded: next stage)
   skew     the fork's attention skew sweep (heterogeneous decode batches); --no-skew leaves it out
+  shared   how much faster decodes run when they read the same cached KV (augur.profile_shared; under a minute).
+  decode   decode steps as vLLM runs them: padded batches, requests of unequal context (augur.profile_decode; minutes).
+           Without it a workload with prefix caching is priced too slow: Qwen3-4B multi-turn chat by about 11%
   convert  augur.cost.convert, with its self-check, into augur/profiles/<hardware>/<model>/<variant>-tp<N>.json.gz;
            the measured environment and memory numbers go into the profile's provenance
 
@@ -42,7 +45,7 @@ from pathlib import Path
 from augur.cost.profiles import default_fork
 from augur.cost.tables import PROFILE_DIR
 
-STAGES = ("check", "memory", "layers", "skew", "convert")
+STAGES = ("check", "memory", "layers", "skew", "shared", "decode", "convert")
 SQRT2 = 1.4142135623730951
 
 # Cluster parameters of the self-check at TP>1 (the fork's cluster config): link, GPU memory, GPU memory
@@ -211,7 +214,8 @@ def _tp_list(tp: int) -> str:
 
 def profiler_command(a, only_skew: bool = False) -> list[str]:
     """The fork profiler invocation for the layers (default) or skew stage."""
-    cmd = [a.python, "-m", "profiler", "profile", a.model, "--hardware", a.hardware, "--tp", _tp_list(a.tp),
+    module = "augur.profile_grid" if a.grid == "fine" and not only_skew else "profiler"
+    cmd = [a.python, "-m", module, "profile", a.model, "--hardware", a.hardware, "--tp", _tp_list(a.tp),
            "--max-num-batched-tokens", str(a.max_batch_tokens), "--max-num-seqs", str(a.max_num_seqs),
            "--max-model-len", str(a.max_model_len), "--attention-max-kv", str(a.max_kv),
            "--gpu-memory-utilization", str(a.gpu_memory_utilization)]
@@ -300,6 +304,11 @@ class Work:
         except (OSError, ValueError, KeyError):
             return False
 
+    def newer_than(self, stage: str) -> bool:
+        """Whether another stage finished after ``stage`` did: a measurement added later is not in the profile yet."""
+        mine = self._marker(stage).stat().st_mtime_ns
+        return any(m.stat().st_mtime_ns > mine for m in self.root.glob("*.done.json"))
+
     def finish(self, stage: str, cmd, **extra) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         self._marker(stage).write_text(json.dumps({"cmd_sha256": self.digest(cmd), "cmd": list(cmd),
@@ -358,6 +367,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default=None, help="vLLM dtype; default: the checkpoint's")
     p.add_argument("--variant", default=None, help="profile folder name; default: the profiler's (e.g. bf16)")
     p.add_argument("--no-skew", action="store_true", help="leave out the skew sweep (hours)")
+    p.add_argument("--grid", choices=["fine", "coarse"], default="fine",
+                   help="fine: more layer sizes, and more decode counts and KV lengths beside a prefill, where doubling "
+                        "misses a bend (augur.profile_grid; the attention sweep takes about twice as long); coarse: the "
+                        "fork's own grid")
     p.add_argument("--decode-q-lens", default=None, metavar="LIST",
                    help="query tokens per decode sequence to profile, e.g. 1,4 for speculative decoding with 3 draft "
                         "tokens (verification steps run 1 + k queries per request; unprofiled lengths are priced "
@@ -426,11 +439,15 @@ def run(a, stages: list[str], work: Path) -> int:
     print("grid (axes before the profiler's feasibility filters and CUDA-graph anchors):")
     for name, pts in preview["axes"].items():
         print(f"  {name:30s} {len(pts):3d} points: {pts if len(pts) <= 24 else str(pts[:10])[:-1] + ', ..., ' + str(pts[-6:])[1:]}")
+    if a.grid == "fine":
+        print("  and, with --grid fine: layer tables every 8 tokens; beside a prefill, decodes every 8 from 40 and KV lengths "
+              "half way between those from 256 to 3072; decodes alone at every count to 16, then every 4 and 8, and all those "
+              "half-way KV lengths")
     print(" ", estimate_text(a, preview))
 
     gpus = []
     config_path = fork_config_path(a.fork, a.model)
-    if "check" in stages or any(s in stages for s in ("layers", "skew", "memory", "convert")):
+    if "check" in stages or any(s in stages for s in ("layers", "skew", "shared", "decode", "memory", "convert")):
         if not Path(a.fork, "profiler", "__main__.py").is_file():
             raise ProfileError(f"{a.fork} is not an LLMServingSim checkout with a profiler (--fork / AUGUR_FORK)")
         config_path, how = ensure_config(a.fork, a.model, a.allow_download, dry)
@@ -450,7 +467,12 @@ def run(a, stages: list[str], work: Path) -> int:
         if dry:
             print("[check] dry run: nvidia-smi and vLLM not queried")
         else:
-            gpus = gpu_info()
+            try:
+                gpus = gpu_info()
+            except ProfileError as e:
+                if stages != ["convert"]:
+                    raise
+                print(f"[check] converting without one ({e})")
             print(f"[check] GPUs: " + "; ".join(f"{g['index']}: {g['name']} {g['memory_gib']} GiB" for g in gpus))
             ver = subprocess.run([a.python, "-c", "import vllm; print(vllm.__version__)"], capture_output=True,
                                  text=True)
@@ -468,6 +490,13 @@ def run(a, stages: list[str], work: Path) -> int:
         steps.append(("layers", profiler_command(a)))
     if "skew" in stages:
         steps.append(("skew", profiler_command(a, only_skew=True)))
+    for stage, command, name in (("shared", shared_command, "shared.csv"), ("decode", decode_command, "decode.json")):
+        if stage in stages:
+            cmd = command(a, json.loads(config_path.read_text()) if config_path.is_file() else {}, work / name)
+            if cmd:
+                steps.append((stage, cmd))
+            else:
+                print(f"[{stage}] skipped: the config names no attention heads")
     out = output_path(a, variant)
     cluster_path = Path(a.cluster_config) if a.cluster_config else work / "cluster.json"
     mem_json = work / f"memory-tp{a.tp}.json"
@@ -476,7 +505,7 @@ def run(a, stages: list[str], work: Path) -> int:
         steps.append(("convert", convert_command(a, variant, out, cluster_path if a.tp > 1 else None, prov_path)))
 
     for stage, cmd in steps:
-        if not dry and not a.force and state.done(stage, cmd):
+        if not dry and not a.force and state.done(stage, cmd) and not (stage == "convert" and state.newer_than(stage)):
             print(f"[{stage}] done before with the same arguments: skipped")
             continue
         if dry:
@@ -486,10 +515,10 @@ def run(a, stages: list[str], work: Path) -> int:
             if stage == "convert":
                 print(f"    output {out}" + ("" if a.variant else " (variant name assumed bf16 until the profiler has run)"))
             continue
-        if stage in ("layers", "skew"):
+        if stage in ("layers", "skew", "shared", "decode"):
             work.mkdir(parents=True, exist_ok=True)
             t0 = time.time()
-            _run(cmd, a.fork, env, work / f"{stage}.log")
+            _run(cmd, "." if stage in ("shared", "decode") else a.fork, env, work / f"{stage}.log")
             state.finish(stage, cmd, seconds=round(time.time() - t0))
         elif stage == "memory":
             _memory(a, gpus, work, cmd, spec_path, mem_json, env, state)
@@ -520,6 +549,9 @@ def _memory(a, gpus, work, cmd, spec_path, mem_json, env, state) -> None:
         shutil.copyfile(fork_config_path(a.fork, a.model), cfg_dir / "config.json")
         spec_path.write_text(json.dumps(probe_spec(a, str(cfg_dir))))
         penv = dict(env, VLLM_LOGGING_LEVEL="INFO")
+        # Twice, reading the second: the first start of a model compiles it, which raises peak activation, and so
+        # shrinks the KV cache, only that once (Qwen3-4B on an RTX 4060 Ti: 1.03 GiB, then 0.56).
+        _run(cmd, ".", penv, work / "memory.log")
         text = _run(cmd, ".", penv, work / "memory.log")
     finally:
         shutil.rmtree(cfg_dir, ignore_errors=True)
@@ -542,6 +574,7 @@ def provenance(a, gpus, mem_json: Path, work: Path) -> dict:
         "command": " ".join(sys.argv),
         "max_kv": a.max_kv, "max_batch_tokens": a.max_batch_tokens, "max_num_seqs": a.max_num_seqs,
         "max_model_len": a.max_model_len, "gpu_memory_utilization": a.gpu_memory_utilization,
+        "grid": a.grid,
         "skew_sweep": not a.no_skew and (work / "skew.done.json").is_file(),
         "finished": time.strftime("%Y-%m-%d"),
     }}
@@ -553,12 +586,38 @@ def provenance(a, gpus, mem_json: Path, work: Path) -> dict:
     return prov
 
 
+def _heads(a, cfg: dict) -> list[str] | None:
+    """Flags for one rank's share of the model's heads; None if config.json names none."""
+    q = cfg.get("num_attention_heads")
+    if not q:
+        return None
+    kv, dim = cfg.get("num_key_value_heads") or q, cfg.get("head_dim") or cfg["hidden_size"] // q
+    return ["--q-heads", str(max(1, q // a.tp)), "--kv-heads", str(max(1, kv // a.tp)), "--head-dim", str(dim)]
+
+
+def shared_command(a, cfg: dict, shots: Path) -> list[str] | None:
+    """The shared-KV measurement; None if config.json names no heads."""
+    heads = _heads(a, cfg)
+    return heads and [a.python, "-m", "augur.profile_shared", "measure", "--grid", "all", "--out", str(shots), *heads]
+
+
+def decode_command(a, cfg: dict, shots: Path) -> list[str] | None:
+    """The measurement of decode steps as they run; None if config.json names no heads."""
+    heads = _heads(a, cfg)
+    return heads and [a.python, "-m", "augur.profile_decode", "measure", "--out", str(shots), "--max-kv", str(a.max_kv),
+                      "--max-num-seqs", str(a.max_num_seqs), *heads]
+
+
 def _convert(a, gpus, work, cmd, out, cluster_path, mem_json, prov_path, env, state, variant) -> None:
     work.mkdir(parents=True, exist_ok=True)
     if a.tp > 1 and not a.cluster_config:
         cluster_path.write_text(json.dumps(cluster_config(a), indent=2))
     prov_path.write_text(json.dumps(provenance(a, gpus, mem_json, work), indent=1, sort_keys=True))
     _run(cmd, ".", env, work / "convert.log")  # exit code != 0 when the self-check finds a mismatch
+    for stage, name in (("shared", "shared.csv"), ("decode", "decode.json")):
+        if (work / f"{stage}.done.json").is_file() and (work / name).is_file():
+            _run([a.python, "-m", f"augur.profile_{stage}", "fit", str(work / name), "--profile", str(out)], ".", env,
+                 work / "convert.log")
     state.finish("convert", cmd, output=str(out))
 
 

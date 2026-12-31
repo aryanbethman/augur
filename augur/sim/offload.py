@@ -18,6 +18,9 @@ kv_offload/cpu/gpu_worker.py):
   step's stores wait for the next step. Then the worker polls: every transfer
   finished by then is reported (job ids to the scheduler; requests whose
   async load finished, as finished_recving).
+  Since vLLM 0.36 (``POLLS_AT_STEP_END``) it goes on polling while the GPU runs
+  the step and the step's output takes what finished meanwhile, so a transfer
+  is reported by the step it ends in, not by the next.
 
 A transfer takes latency + bytes / bandwidth (``OffloadLink``), the cost
 LLMServingSim gives a kv_load / kv_evict row on its CPU memory. Lanes do not
@@ -39,7 +42,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+# vLLM's worker reports the transfers that finished while the GPU ran a step with that step's output (0.36), not only
+# those finished when it launched the step (0.33).
+POLLS_AT_STEP_END = "supports_transfer_polling" in vars(OffloadingConnector)
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,10 @@ class SimOffloadWorker:
     """Stands in for OffloadingConnectorWorker and its CPU OffloadingWorker.
     Called by: SimWorker.execute_model (pre_forward, post_forward),
     Coordinator (next_end, deliverable). Calls: OffloadLink."""
+
+    metadata_type = OffloadingConnectorMetadata
+    polls_at_step_end = POLLS_AT_STEP_END
+    finished_sending: frozenset = frozenset()  # vLLM's offloading tracks its stores by job, not by request
 
     def __init__(self, link: OffloadLink, block_bytes: int, replay_done_ns: dict[int, int] | None = None, net=None,
                  replay_same_step=None):
@@ -146,6 +158,14 @@ class SimOffloadWorker:
                 finished_recving.add(t.req_id)
         return finished_recving, out
 
+    @property
+    def stores_left(self) -> bool:
+        """Stores wait for the engine's next step. Called by: Coordinator._sleep_after_empty_step."""
+        return bool(self._deferred_stores)
+
+    def engine_finished(self, request_ids) -> None:
+        return None
+
     def commit_loads(self, forward_end_ns: int) -> None:
         """Submit the loads post_forward held back, behind a forward ending at forward_end_ns."""
         meta, self._uncommitted = self._uncommitted, None
@@ -180,9 +200,12 @@ class SimOffloadWorker:
     def _submit(self, lane: _Lane, jid: int, job: TransferJob, req_id: str | None, after_ns: int) -> int:
         gpu = job.src_spec if isinstance(job.src_spec, GPULoadStoreSpec) else job.dst_spec
         nbytes = len(gpu.block_ids) * self.block_bytes
-        if self.replay_same_step is not None and jid in self.replay_done_ns and self.replay_same_step(jid):
-            # The logged worker reported it in this step: done at this step's start, so this step's poll reports it.
-            done = self.replay_done_ns[jid]
+        done = self.replay_done_ns.get(jid)
+        same_step = done is not None and self.replay_same_step is not None and self.replay_same_step(jid)
+        if same_step or (done is not None and done < after_ns):
+            # The logged worker reported it in this step (done at its start, so this step's poll reports it), or at a poll
+            # that comes, on this clock, before the work it queues behind is over: its CPU polled later than the log's
+            # step start says. The log decides.
             lane.queue.append(_Transfer(jid, req_id, lane is not self.stores, nbytes, done, done, in_fabric=False))
             self._inflight[jid] = lane.queue[-1]
             return done
@@ -199,7 +222,7 @@ class SimOffloadWorker:
         start = max(after_ns, lane.free_ns)
         end = start + self.link.transfer_ns(nbytes)
         if jid in self.replay_done_ns:
-            end = max(start, self.replay_done_ns[jid])  # earlier only if the replay already diverged
+            end = max(start, self.replay_done_ns[jid])  # earlier only behind a transfer of its lane still under way
         lane.free_ns = end
         lane.queue.append(_Transfer(jid, req_id, lane is not self.stores, nbytes, start, end))
         self._inflight[jid] = lane.queue[-1]

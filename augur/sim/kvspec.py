@@ -26,7 +26,8 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
-from vllm.v1.worker.utils import customize_attention_spec
+
+from augur.sim.vllm_compat import LAYER_CONFIGS
 
 # Module-level groups the model constructors read (get_tp_group() and friends), set to stubs while building.
 _SHARED_EXPERTS = "vllm.model_executor.layers.fused_moe.runner.shared_experts"
@@ -83,19 +84,20 @@ def _on_meta_device(vllm_config):
         device_config.device = device
 
 
-_cache: dict[tuple, dict[str, KVCacheSpec]] = {}
+_cache: dict[tuple, dict] = {}
 
 
 def _build_key(vllm_config) -> tuple:
     """What layer construction reads: vLLM's own config hash (model, cache, parallel, attention and quantization
-    settings), plus the fields that fix the specs, spelled out. Engines of one run share it."""
+    settings; 0.36 has none, there the attention settings), plus the fields that fix the specs, spelled out. Engines of one run share it."""
     mc, cc, pc = vllm_config.model_config, vllm_config.cache_config, vllm_config.parallel_config
-    return (vllm_config.compute_hash(), mc.hf_config.to_json_string(), str(mc.dtype), cc.cache_dtype, cc.block_size,
+    whole = vllm_config.compute_hash() if hasattr(vllm_config, "compute_hash") else repr(vllm_config.attention_config)
+    return (whole, mc.hf_config.to_json_string(), str(mc.dtype), cc.cache_dtype, cc.block_size,
             pc.tensor_parallel_size, pc.pipeline_parallel_size, pc.data_parallel_size, pc.enable_expert_parallel)
 
 
-def layer_kv_specs(vllm_config) -> dict[str, KVCacheSpec]:
-    """{layer name: KV spec} of the model in ``vllm_config``, as vLLM's GPU model runner builds it.
+def layer_kv_specs(vllm_config) -> dict:
+    """{layer name: KV spec (vLLM 0.36: KVCacheLayerConfig; vllm_compat.spec_of gives the spec of either)} of the model in ``vllm_config``, as vLLM's GPU model runner builds it.
 
     Built once per distinct model build (about 0.1 s each): engines that share it get copies of the same specs,
     which are immutable. Raises ValueError when vLLM's model class cannot be built here, or a layer answers with
@@ -106,7 +108,7 @@ def layer_kv_specs(vllm_config) -> dict[str, KVCacheSpec]:
     return dict(_cache[key])
 
 
-def _build(vllm_config) -> dict[str, KVCacheSpec]:
+def _build(vllm_config) -> dict:
     arch = vllm_config.model_config.architecture
     compilation = vllm_config.compilation_config
     registered, compilation.static_forward_context = compilation.static_forward_context, {}
@@ -126,8 +128,12 @@ def _build(vllm_config) -> dict[str, KVCacheSpec]:
     return specs
 
 
-def _collect(vllm_config, layers) -> dict[str, KVCacheSpec]:
-    """Mirror of GPUModelRunner.get_kv_cache_spec over the constructed layers."""
+def _collect(vllm_config, layers) -> dict:
+    """GPUModelRunner's own collection over the constructed layers (0.36), or a mirror of it (0.33)."""
+    if LAYER_CONFIGS:
+        from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
+        return get_kv_cache_layer_configs(vllm_config)
+    from vllm.v1.worker.utils import customize_attention_spec
     specs: dict[str, KVCacheSpec] = {}
     for name, module in layers.items():
         if isinstance(module, Attention) and module.kv_sharing_target_layer_name:

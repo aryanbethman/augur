@@ -26,20 +26,32 @@ The layer order, ``L`` and the table values are read from the profile file.
 * ``attention``: four-dimensional, over (prefill chunk tokens, prefill key,
   number of decodes, decode KV length).  The two table axes bracketing the
   chunk and the decode count give four corners, each a bilinear interpolation
-  over (prefill key, KV length); a missing corner uses the nearest profiled
-  (chunk, decodes) pair.  ``prefill_key`` is the query-weighted mean of
+  over (prefill key, KV length). The decode counts are those profiled beside
+  that chunk: a grid can hold more of them without a prefill. LLMServingSim takes the
+  nearest profiled (chunk, decodes) pair for a missing corner (``lss_lookup=True``).  ``prefill_key`` is the query-weighted mean of
   ``history + chunk / 2``; the decode KV length is the mean over decodes.
 * skew: with more than one decode of unequal KV length, the attention time is
   ``t_mean + alpha * (t_max - t_mean)`` where ``t_max`` is the lookup at the
   longest KV and ``alpha`` comes from a calibrated bucket table (decode count,
   prefill chunk and relative gap ``(t_max - t_mean) / t_mean``).
+* decodes without a prefill (optional ``decode_attention`` entry, ``augur.profile_decode``): timed as vLLM runs them,
+  padded to a CUDA-graph size, at more counts. With ``E(n, kv)`` = that table for ``n`` equal decodes, unequal ones cost
+  ``E(n, mean) + a(n) * (E(n, max) - E(n, mean)) + b(n) * x * E(n, mean)``, where ``x`` is the share of the KV tokens
+  that the longer half of the requests holds beyond an even split. It replaces the table and the skew cells there.
+* whole decode steps (optional ``decode_step`` entry, ``augur.profile_step``): a server runs a step of decodes alone, one
+  token each, as one CUDA graph. What it takes less than the sum above is added (it is negative), by number of requests and
+  mean KV length; linear in between, the end values outside.
+* tokens per decode (1 + drafts under speculative decoding): one attention table per profiled count; between two of
+  them, and above the last two, the time is on the line through them.
 
 * shared KV (optional ``shared_kv`` entry of the profile): the attention table is measured with every decode on
   blocks of its own, so each KV byte comes from GPU memory.  Under prefix caching, requests of a batch share
   blocks (``SeqWork.shared_kv``); a block several of them read stays in the L2 cache and the kernel runs faster than
   the table says.  With ``u`` = distinct KV tokens / total KV tokens of the decodes and ``c(n)`` the profile's floor
   at ``n`` decodes (linear in n, clamped), the decode part of the attention time (the lookup less the lookup without
-  decodes) is scaled by ``min(1, (u**p + c(n)**p) ** (1/p))``.  The profile's provenance says how ``p`` and ``c``
+  decodes) is scaled by ``min(1, (u**p + c(n)**p) ** (1/p))``.  Contexts of 8,192 tokens and more save less, above all
+  in small batches: there (``long`` in the entry) the scale is ``1 - s(n, kv) * (1 - u)`` with the measured slope ``s``,
+  and between 4,096 and 8,192 tokens it goes from one to the other in log(kv).  The profile's provenance says how ``p`` and ``c``
   were fitted.  Without the entry, or when nothing is shared, the lookup above is the price.
 
 Mixture-of-experts models (``kind: "moe"``).  Every layer outside the MoE block is priced as above.  The MoE
@@ -114,6 +126,7 @@ import bisect
 import gzip
 import json
 import logging
+import math
 from pathlib import Path
 from typing import NamedTuple
 
@@ -146,6 +159,11 @@ def _interp1d(keys, values, query):
     if x1 == x0:
         return y0
     return y0 + (query - x0) / (x1 - x0) * (y1 - y0)
+
+
+def _clamped(keys, values, query):
+    """Linear between the keys, the end value outside them."""
+    return _interp1d(keys, values, min(max(query, keys[0]), keys[-1]))
 
 
 def _axis_bracket(values, query):
@@ -197,8 +215,9 @@ CACHE_MAX = 1 << 17
 class _Attention:
     """One kernel at one decode query length: slices keyed by (chunk, decodes)."""
 
-    def __init__(self, spec):
+    def __init__(self, spec, lss_lookup: bool = False):
         axes = spec["kd_axes"]
+        self.lss_lookup = lss_lookup
         self.slices = {}
         for s in spec["slices"]:
             kd = axes[s["kd"]]
@@ -207,6 +226,8 @@ class _Attention:
         self._memo = {}  # lookup() is pure and batch shapes repeat (several layers, steps and engines share one)
         self.pc_vals = sorted({pc for pc, _ in self.pairs})
         self.nd_vals = sorted({nd for _, nd in self.pairs})
+        self.nd_of = {pc: sorted(nd for p, nd in self.pairs if p == pc) for pc in self.pc_vals}  # decode counts per chunk
+        self.mixed_pcs = [pc for pc in self.pc_vals if self.nd_of[pc][-1] > 0]
         # largest profiled value on each axis; a lookup above it extrapolates
         self.limits = {"prefill chunk tokens": self.pc_vals[-1], "decodes": self.nd_vals[-1],
                        "decode KV length": max(max(a) for a in axes),
@@ -243,6 +264,18 @@ class _Attention:
 
     def _lookup(self, prefill_chunk, prefill_key, n_decode, kv):
         kv = max(int(kv), 0)
+        if not self.lss_lookup:
+            pcs, n = self.pc_vals if n_decode <= 0 else self.mixed_pcs, max(int(n_decode), 0)
+
+            def at(pc):
+                nds = self.nd_of[pc]
+                lo, hi, t = _axis_bracket(nds, n)
+                v = self._slice(pc, nds[lo], prefill_key, kv)
+                return v + t * (self._slice(pc, nds[hi], prefill_key, kv) - v) if hi != lo else v
+
+            lo, hi, t = _axis_bracket(pcs, max(int(prefill_chunk), 0))
+            v = at(pcs[lo])
+            return max(1, int(v + t * (at(pcs[hi]) - v) if hi != lo else v))
         lo_pc, hi_pc, t_pc = _axis_bracket(self.pc_vals, max(int(prefill_chunk), 0))
         lo_nd, hi_nd, t_nd = _axis_bracket(self.nd_vals, max(int(n_decode), 0))
 
@@ -385,11 +418,12 @@ class TableCost(RingTP):
     ``npu_mem_bw`` (GB/s; default: the profile's ``hardware`` entry, else
     ``GPU_FACTS`` for its hardware).  ``shared_kv=False`` ignores the profile's
     shared-KV model (decode attention priced as if no two requests shared a block).
+    ``lss_lookup=True`` looks attention up exactly as LLMServingSim does, for comparisons with it.
     """
 
     def __init__(self, profile_path, cpu_mem_bw: float = 256.0, cpu_mem_latency_ns: int = 0,
                  link_bw: float = 16.0, link_latency_ns: int = 20_000, npu_mem_bw: float | None = None,
-                 shared_kv: bool = True):
+                 shared_kv: bool = True, lss_lookup: bool = False):
         with gzip.open(profile_path, "rt", encoding="utf-8") as f:
             p = json.load(f)
         if p.get("format_version") != FORMAT_VERSION:
@@ -423,10 +457,12 @@ class TableCost(RingTP):
         self.cpu_mem_latency_ns = cpu_mem_latency_ns
         self._dense = {n: (t["keys"], t["ns"]) for n, t in p["dense"].items()}
         self._per_seq = {n: (t["keys"], t["ns"]) for n, t in p["per_sequence"].items()}
-        self._attn = {layer: {int(q): _Attention(spec) for q, spec in by_q.items()}
+        self._attn = {layer: {int(q): _Attention(spec, lss_lookup) for q, spec in by_q.items()}
                       for layer, by_q in p["attention"].items()}
         self._skew = p["skew"]
         self._shared = p.get("shared_kv") if shared_kv else None
+        self._decode = None if lss_lookup else p.get("decode_attention")
+        self._whole = None if lss_lookup else p.get("decode_step")
         self._moe_exact = (moe or {}).get("exact", {})
         self._moe_balanced = (moe or {}).get("balanced", {})
         self._moe_dp = (moe or {}).get("dp", {})
@@ -446,8 +482,8 @@ class TableCost(RingTP):
         self._warned: set = set()
         self._cache: dict[tuple, int] = {}
         # Steps priced above the profile's largest value on some axis (linear extrapolation from the
-        # top two grid points, not a measurement): which axes, per step shape, and how many steps.
-        self._beyond: dict[tuple, tuple] = {}
+        # top two grid points, not a measurement): which of the cached shapes are, and how many steps.
+        self._beyond: set[tuple] = set()
         self._limits = {"tokens": min(keys[-1] for keys, _ in self._dense.values()),
                         "sequences": min(keys[-1] for keys, _ in self._per_seq.values())}
         self.steps = 0
@@ -458,12 +494,13 @@ class TableCost(RingTP):
     # --- attention -------------------------------------------------------
 
     def _attention_table(self, layer, q):
+        """The table of the profiled query length nearest to ``q`` (ties down)."""
         by_q = self._attn[layer]
         q = max(1, int(q))
         if q in by_q:
             return by_q[q]
         nearest = min(by_q, key=lambda k: (abs(k - q), k))
-        if (layer, q) not in self._warned:
+        if len(by_q) == 1 and (layer, q) not in self._warned:
             self._warned.add((layer, q))
             log.warning("decode_q_len=%d was not profiled for %r (have %s); using %d", q, layer, sorted(by_q), nearest)
         return by_q[nearest]
@@ -494,12 +531,55 @@ class TableCost(RingTP):
         u = 1.0 - min(shared, kv_total) / kv_total
         p = spec["p"]
         floor = _interp1d(spec["nd"], spec["floor"], n)
-        return min(1.0, (u ** p + floor ** p) ** (1.0 / p))
+        short = min(1.0, (u ** p + floor ** p) ** (1.0 / p))
+        long, kv = spec.get("long"), kv_total / n
+        if not long or kv <= 4096:
+            return short
+        i, j, t = _axis_bracket(long["nd"], min(n, long["nd"][-1]))
+        lo, hi = (_clamped(*long["slope"][k], kv) for k in (i, j))
+        far = 1.0 - (lo + t * (hi - lo)) * (1.0 - u)
+        return far if kv >= 8192 else short + (far - short) * math.log2(kv / 4096)
 
-    def _attention_ns(self, layer, pc, key, n, kv_mean, kv_max, q, shared=0):
+    def _decode_ns(self, n, kv_mean, kv_max, top) -> float:
+        """Attention of ``n`` decodes and nothing else, from ``decode_attention`` (module docstring); ``top``: KV tokens
+        of the longer half of them. Called by: _attention_at."""
+        d = self._decode
+        i, j, t = _axis_bracket(d["counts"], n)
+
+        def equal(kv):
+            lo, hi = (_interp1d(*d["ns"][k], kv) for k in (i, j))
+            return lo + t * (hi - lo)
+        ns = equal(kv_mean)
+        if n > 1 and kv_max > kv_mean > 0:
+            (a0, b0), (a1, b1) = d["uneven"][i], d["uneven"][j]
+            beyond = max(0.0, (top - (n + 1) // 2 * kv_mean) / (n * kv_mean))
+            ns += (a0 + t * (a1 - a0)) * (equal(kv_max) - ns) + (b0 + t * (b1 - b0)) * beyond * ns
+        return ns
+
+    def _whole_step_ns(self, n, kv_mean) -> int:
+        """A decode step on the server less the sum of its layers (``decode_step``, module docstring). Called by: step_ns."""
+        w = self._whole
+        return int(_clamped(w["kv"], [_clamped(c, ns, n) for c, ns in zip(w["counts"], w["ns"])], kv_mean))
+
+    def _attention_ns(self, layer, pc, key, n, kv_mean, kv_max, q, shared=0, top=0):
+        """One attention call. A query length between two profiled ones, or above the last two, is on the line through
+        them; with one profiled length, that one is used."""
+        by_q = self._attn[layer]
+        if q in by_q or len(by_q) == 1:
+            return self._attention_at(layer, pc, key, n, kv_mean, kv_max, q, shared, top)
+        qs = sorted(by_q)
+        i = min(max(bisect.bisect_left(qs, q), 1), len(qs) - 1)
+        lo, hi = qs[i - 1], qs[i]
+        t_lo, t_hi = (self._attention_at(layer, pc, key, n, kv_mean, kv_max, k, shared, top) for k in (lo, hi))
+        return max(1, int(round(t_lo + (t_hi - t_lo) * (q - lo) / (hi - lo))))
+
+    def _attention_at(self, layer, pc, key, n, kv_mean, kv_max, q, shared, top=0):
         table = self._attention_table(layer, q)
-        t_mean = table.lookup(pc, key, n, kv_mean)
-        if n <= 1 or kv_max == kv_mean:
+        alone = self._decode is not None and pc == 0 and q == 1 and n <= self._decode["counts"][-1]
+        t_mean = table.lookup(pc, key, n, kv_mean) if not alone else 0
+        if alone:
+            ns = max(1, int(round(self._decode_ns(n, kv_mean, kv_max, top))))
+        elif n <= 1 or kv_max == kv_mean:
             ns = max(1, int(round(t_mean)))
         else:
             t_max = table.lookup(pc, key, n, kv_max)
@@ -585,7 +665,8 @@ class TableCost(RingTP):
 
     def _batch_key(self, shape: StepShape) -> tuple:
         """What a batch's layer prices depend on: (prefill chunks, decodes, decode query length, mean and max
-        decode KV length, decode KV tokens shared with another decode; 0 unless the profile prices sharing)."""
+        decode KV length, decode KV tokens shared with another decode; 0 unless the profile prices sharing, KV tokens of
+        the longer half of the decodes; 0 unless the step has nothing else and the profile prices that)."""
         pre, dec, dq, shared = [], [], 0, 0
         for s in shape.seqs:  # one pass: this runs on every step
             if s.is_decode:
@@ -597,12 +678,16 @@ class TableCost(RingTP):
             else:
                 pre.append((s.num_new, s.num_computed_before))
         n_dec = len(dec)
+        top = 0
+        if self._decode is not None and not pre and n_dec > 1:
+            dec.sort()
+            top = sum(dec[n_dec // 2:])
         return (tuple(pre), n_dec, dq or 1, sum(dec) // n_dec if n_dec else 0, max(dec, default=0),
-                shared if self._shared else 0)
+                shared if self._shared else 0, top)
 
     def _pricer(self, batch: tuple, tokens: int, rows: int):
         """price(layer name) for one batch (``_batch_key``) of ``tokens`` forward tokens and ``rows`` sequences."""
-        pre, n_dec, dq, kv_mean, kv_max, shared = batch
+        pre, n_dec, dq, kv_mean, kv_max, shared, top = batch
         t, r = max(int(tokens), 1), max(int(rows), 1)
 
         def price(name):
@@ -613,7 +698,7 @@ class TableCost(RingTP):
                 chunk = sum(q for q, _ in pre)
                 if chunk == 0 and n_dec == 0:  # no attention kernel is launched (fork: _emit_npu_attention)
                     return 0
-                return self._attention_ns(name, chunk, _prefill_key(pre), n_dec, kv_mean, kv_max, dq, shared)
+                return self._attention_ns(name, chunk, _prefill_key(pre), n_dec, kv_mean, kv_max, dq, shared, top)
             if name in self._per_seq:
                 keys, vals = self._per_seq[name]
                 return max(1, int(_interp1d(keys, vals, r)))
@@ -709,7 +794,7 @@ class TableCost(RingTP):
 
     def step_ns(self, shape: StepShape) -> int:
         batch = self._batch_key(shape)
-        pre, n_dec, dq, _, kv_max, _ = batch
+        pre, n_dec, dq, kv_mean, kv_max, _, _ = batch
         tokens = shape.forward_tokens
         rows = 0 if shape.dummy else len(shape.seqs)
         key = (*batch, tokens, rows)
@@ -724,7 +809,6 @@ class TableCost(RingTP):
         price = self._pricer(batch, tokens, rows)
         beyond = self._beyond_axes(pre, n_dec, kv_max, dq, max(int(tokens), 1), max(int(rows), 1))
         if beyond:
-            self._beyond[key] = beyond
             self.steps_beyond_profile += 1
         ns = sum(price(n) for n in self._prologue)
         ns += self._repeat * sum(count * price(n) for n, count in self._block.items())
@@ -734,7 +818,12 @@ class TableCost(RingTP):
         else:  # token ids in, sampled ids out: both in CPU memory ("REMOTE")
             ns += self.cpu_mem_latency_ns + int(self._in_bytes_per_token * tokens / self.cpu_mem_bw)
             ns += self.cpu_mem_latency_ns + int(self._out_bytes_per_seq * rows / self.cpu_mem_bw)
+        if self._whole is not None and n_dec and not pre and dq == 1:
+            ns = max(1, ns + self._whole_step_ns(n_dec, kv_mean))
         if len(self._cache) >= CACHE_MAX:
             self._cache.clear()
+            self._beyond.clear()
         self._cache[key] = ns
+        if beyond:
+            self._beyond.add(key)
         return ns

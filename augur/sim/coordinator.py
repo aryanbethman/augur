@@ -20,8 +20,11 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+from vllm.v1.outputs import KVConnectorOutput
+
 from augur.cost import adjust_gpu_ns
 from augur.sim.engine import SimEngine, _stepping
+from augur.sim.offload import POLLS_AT_STEP_END
 from augur.sim.router import Router
 from augur.trace.metrics import CallRecord, Recorder
 from augur.trace.workload import Call, Session, Workload, strip_pd_suffix
@@ -57,6 +60,7 @@ ARRIVAL, TRANSFER_DONE, STEP_DONE, CAUSED_ARRIVAL = 0, 1, 2, 3
 # An engine with unfinished requests that schedules no token for this long
 # (simulated) is stuck: a run stops rather than spinning forever.
 STALL_NS = 60 * 1_000_000_000
+EMPTY_STEP_SLEEP_NS = 1_000_000  # what vLLM's engine loop sleeps after a step that computed nothing while requests wait
 
 
 @dataclass
@@ -112,8 +116,16 @@ class Coordinator:
     def __init__(self, engines: list[SimEngine], router: Router, workload: Workload,
                  lss_idle_quantum_ns: int = 0, decode_router: Router | None = None,
                  pd_link: PDLink | None = None, frontend_latency_ns: int = 0, delivery_latency_ns: int = 0,
-                 frontend_ns_per_token: float = 0.0, topology=None):
+                 frontend_ns_per_token: float = 0.0, topology=None, max_concurrency: int | None = None,
+                 request_timeout_ns: int | None = None):
         self.engines = engines
+        # The client's side: at most max_concurrency calls sent and unanswered (the rest wait, first come first served),
+        # and a call unanswered for request_timeout_ns is given up.
+        self.max_concurrency = max_concurrency
+        self.request_timeout_ns = request_timeout_ns
+        self._open: set[str] = set()  # calls holding one of the client's slots
+        self._client_queue: deque = deque()  # (when it wanted to send, call), waiting for a slot
+        self.client_waits_ns: list[int] = []  # with a cap: each sent call's wait for its slot
         # --contention on (augur.sim.fabric): every transfer is a flow through shared resources.
         self.topology = topology
         self.fabric = topology.fabric if topology is not None else None
@@ -133,6 +145,7 @@ class Coordinator:
         # its KV has been pulled. Colocated when no engine has a kv_role.
         self.prefill_engines = [e for e in engines if e.spec.kv_role == "kv_producer"]
         self.decode_engines = [e for e in engines if e.spec.kv_role == "kv_consumer"]
+        self._engine_by_id = {e.engine_id: e for e in engines}
         self.pd = bool(self.prefill_engines)
         if self.pd and not self.decode_engines:
             raise ValueError("PD needs at least one decode engine")
@@ -186,6 +199,7 @@ class Coordinator:
         self._sessions: dict[str, Session] = {}
         self._entries = workload.entries()
         self._last_entry_ns = -1
+        self._intake_ns: dict[int, int] = {}  # engine id -> when its API server hands over the newest call sent to it
         self.wall_s = 0.0
 
     def _push(self, t: int, prio: int, kind: str, payload) -> None:
@@ -209,7 +223,63 @@ class Coordinator:
 
     def _pick(self, router: Router, call: Call, engines: list[SimEngine]) -> SimEngine:
         eid = router.route(call, engines, self.now)
-        return next(e for e in engines if e.engine_id == eid)
+        return self._engine_by_id[eid]
+
+    def _client_send(self, call: Call, exact: bool = True) -> None:
+        """The client sends the call, once it has a slot for it (--max-concurrency). Called by: _on_arrival."""
+        if self.max_concurrency:
+            if len(self._open) >= self.max_concurrency:
+                self._client_queue.append((self.now, call))
+                return
+            self._open.add(call.call_id)
+            self.client_waits_ns.append(0)
+        self._release(call, exact)
+
+    def _on_slot(self, call_id: str) -> None:
+        """The client is done with a call (answered or given up): the next waiting one goes out. A call can end twice
+        (answered, then its timeout passes); only the first frees the slot. Called by: _on_arrival."""
+        if call_id not in self._open:
+            return
+        self._open.remove(call_id)
+        if self._client_queue:
+            since, call = self._client_queue.popleft()
+            self._open.add(call.call_id)
+            self.client_waits_ns.append(self.now - since)
+            self._release(call)
+
+    def _arm_cancel(self, call: Call) -> None:
+        """Queue the moment the client gives up on a call it has just sent, if it ever does: its slot is free then,
+        and the engine hears of it once the API server has seen the disconnect. Called by: _release."""
+        if call.abort_ns is not None:  # replay: the logged engine's abort, whatever the client did
+            self._push(max(call.abort_ns, self.now), ARRIVAL, "abort", call.call_id)
+            return
+        limits = [x for x in (call.cancel_after_ns, self.request_timeout_ns) if x is not None]
+        if not limits:
+            return
+        call.cancel_ns = self.now + min(limits)
+        if self.max_concurrency:
+            self._push(call.cancel_ns, ARRIVAL, "slot", call.call_id)
+        self._push(call.cancel_ns + self.frontend_latency_ns, ARRIVAL, "abort", call.call_id)
+
+    def _on_abort(self, call_id: str) -> None:
+        """The disconnect reaches the engine: vLLM aborts the request, wherever it is (still in the API server, waiting,
+        running, pulling KV). A real engine core handles an abort that comes in during a step right after it, before the
+        step's outputs; here the outputs are already applied at the step's start, and as nothing is scheduled in between
+        the scheduler ends up in the same state. Called by: _on_arrival."""
+        rec = self._records.get(call_id)
+        if rec is None:
+            return  # answered before the client gave up
+        eng = self._call_engine[call_id]
+        rid = self._engine_request_id(call_id, eng)
+        if rid in eng.core.scheduler.requests:
+            eng.abort(rid)
+        self._finish(call_id, rec, eng, aborted=True)
+
+    def _engine_request_id(self, call_id: str, eng: SimEngine) -> str:
+        """The id under which ``eng`` knows the call. Called by: _on_abort, _finish."""
+        if self.pd:
+            return call_id + ("@p" if eng.spec.kv_role == "kv_producer" else "@d")
+        return self.request_ids.get(call_id, call_id)
 
     def _release(self, call: Call, exact: bool = True) -> None:
         eng = self._pick(self.router, call, self.entry_engines)
@@ -224,13 +294,18 @@ class Coordinator:
         self._records[call.call_id] = rec
         self._calls[call.call_id] = call
         self._call_engine[call.call_id] = eng
+        self._arm_cancel(call)
         delay = self.frontend_latency_ns + int(self.frontend_ns_per_token * len(call.prompt_ids))
         if delay:
             # The API server's work before the engine sees the request (HTTP,
             # tokenization, hand-off); the call's times stay measured from
-            # when the client sent it.
+            # when the client sent it. A server hands calls over in the order
+            # they were sent: a short prompt does not overtake a long one
+            # (real vLLM 0.33 bursts: rank correlation of engine order with
+            # send order 1.00, with prompt length 0.05).
             eng.admitting += 1
-            self._push(self.now + delay, ARRIVAL, "admit", (eng, call))
+            at = self._intake_ns[eng.engine_id] = max(self.now + delay, self._intake_ns.get(eng.engine_id, 0))
+            self._push(at, ARRIVAL, "admit", (eng, call))
         else:
             self._admit(eng, call)
 
@@ -255,22 +330,27 @@ class Coordinator:
             self._pull_entry()
             if isinstance(p, Session):
                 self._sessions[p.session_id] = p
-                self._release(self.workload.next_call(p, self.now))
+                self._client_send(self.workload.next_call(p, self.now))
             else:
-                self._release(p)
+                self._client_send(p)
         elif ev.kind == "session_call":
             s = self._sessions[p]
-            self._release(self.workload.next_call(s, self.now), exact=False)
+            self._client_send(self.workload.next_call(s, self.now), exact=False)
+        elif ev.kind == "slot":
+            self._on_slot(p)
+        elif ev.kind == "abort":
+            self._on_abort(p)
         elif ev.kind == "wake":
             p.wake_at = None
         elif ev.kind == "poll":
             p.xfer_wake_at = None
         elif ev.kind == "admit":
             p[0].admitting -= 1
-            self._admit(*p)
+            if p[1].call_id in self._records:  # else the client gave up while the API server had it
+                self._admit(*p)
         elif ev.kind == "decode_dispatch":
             cid, params = p
-            call = self._calls[cid]
+            call = self._calls[cid]  # an abort is an ARRIVAL: none can come between the prefill's landing and this
             d = self._pick(self.decode_router, call, self.decode_engines)
             self._call_engine[cid] = d
             self._records[cid].instance_id = d.engine_id
@@ -278,13 +358,29 @@ class Coordinator:
 
     def _on_transfer_done(self, ev: _Event) -> None:
         d, d_rid, p, p_rid = ev.payload
-        d.ctx.deliver_recving.add(d_rid)
+        if d_rid in d.ctx.same_step_recvs:
+            d.ctx.same_step_recvs.remove(d_rid)
+        elif d_rid in d.core.scheduler.requests:  # else aborted before it asked for blocks: only the prefill side hears
+            d.ctx.deliver_recving.add(d_rid)
         if p is not None and p_rid is not None:
             p.ctx.deliver_sending.add(p_rid)
+
+    @staticmethod
+    def _take_pulls(eng: SimEngine) -> None:
+        """Prefill/decode: the KV pulls that ended while this step ran reach the scheduler with the step's output, as in
+        vLLM since 0.36 (augur.sim.offload.POLLS_AT_STEP_END); 0.33 reports them with the next step's. The output itself
+        was applied when the step began, before they had ended. Called by: _on_step_done."""
+        ctx = eng.ctx
+        eng.core.scheduler._update_from_kv_xfer_finished(KVConnectorOutput(
+            finished_sending=set(ctx.deliver_sending) or None, finished_recving=set(ctx.deliver_recving) or None))
+        ctx.deliver_recving.clear()
+        ctx.deliver_sending.clear()
 
     def _on_step_done(self, ev: _Event) -> None:
         eng, outputs = ev.payload
         eng.busy = False
+        if POLLS_AT_STEP_END and (eng.ctx.deliver_recving or eng.ctx.deliver_sending):
+            self._take_pulls(eng)
         if eng.spec.kv_events:
             # vLLM published this step's KV events when it applied the outputs; the
             # router hears of them when the step lands.
@@ -294,10 +390,22 @@ class Coordinator:
         for eco in outputs.values():
             for o in eco.outputs:
                 cid = self._cid(o.request_id)
-                rec = self._records[cid]
+                rec = self._records.get(cid)
+                if rec is None:
+                    # Cancelled while this step ran. A prefill that finished in it holds its blocks for a decode engine
+                    # that will never pull them (a real engine core aborts it before the step's outputs): let them go.
+                    if o.finish_reason is not None and o.kv_transfer_params:
+                        eng.ctx.deliver_sending.add(o.request_id)
+                    continue
                 if o.request_id.endswith("@p"):
                     # The prefill engine's one token goes back to the proxy, not
                     # the client; the client's tokens come from the decode engine.
+                    if o.finish_reason is not None and cid not in getattr(self.decode_router, "where", (cid,)):
+                        # Replay: no decode engine's log has the call. Its client left during this last prefill step,
+                        # which the prefill engine's log cannot say (the request had finished there).
+                        eng.ctx.deliver_sending.add(o.request_id)
+                        self._finish(cid, rec, eng, aborted=True)
+                        continue
                     if o.finish_reason is not None:
                         eng.ctx.output_ids.pop(o.request_id, None)
                         eng.ctx.recorded.discard(o.request_id)
@@ -306,34 +414,52 @@ class Coordinator:
                         if not o.kv_transfer_params:
                             raise RuntimeError(f"{o.request_id}: prefill engine returned no kv_transfer_params")
                         # The proxy forwards to decode once it has this response.
-                        self._push(self.now, CAUSED_ARRIVAL, "decode_dispatch", (cid, o.kv_transfer_params))
+                        # (A replay: when the log has the call reaching the decode engine.)
+                        self._push(self._logged(cid, "decode_add_ns", self.now), CAUSED_ARRIVAL, "decode_dispatch",
+                                   (cid, o.kv_transfer_params))
                     continue
                 if not rec.token_times and o.new_token_ids and hasattr(self.router, "first_token"):
                     self.router.first_token(self._calls[cid], self.now)
                 rec.token_times.extend([self.now + self.delivery_latency_ns] * len(o.new_token_ids))
                 if o.finish_reason is not None:
+                    if not rec.token_times:
+                        raise RuntimeError(f"{cid}: vLLM ended the request without a token ({o.finish_reason}): "
+                                           "its log above says why")
                     self._finish(cid, rec, eng)
         if eng.core.scheduler.get_num_unfinished_requests() == 0 and eng.idle_since is None:
             # Idle from the moment its last step completes, before any session
             # call released at this same instant (matters only for the quantum).
             eng.idle_since = self.now
 
-    def _finish(self, call_id: str, rec: CallRecord, eng: SimEngine) -> None:
+    def _finish(self, call_id: str, rec: CallRecord, eng: SimEngine, aborted: bool = False) -> None:
+        """The call is over: answered, or ``aborted`` (now is when the engine heard its client had gone). A client that
+        gave up while the last token was on its way to it never saw the end either."""
         # The client has the last token, and acts on it, delivery_latency_ns after the engine emits it.
-        done_ns = self.now + self.delivery_latency_ns
-        rec.end_ns = done_ns
-        self.recorder.done.append(rec)
+        done_ns = self.now + (0 if aborted else self.delivery_latency_ns)
         call = self._calls.pop(call_id)
+        rec.cancelled = aborted or (call.cancel_ns is not None and done_ns > call.cancel_ns)
+        if rec.cancelled:
+            rec.end_ns = self.now if call.cancel_ns is None else call.cancel_ns  # a replay knows only the engine's side
+            while len(rec.token_times) and rec.token_times[-1] > rec.end_ns:
+                rec.token_times.pop()
+            self.recorder.cancelled.append(rec)
+        else:
+            rec.end_ns = done_ns
+            self.recorder.done.append(rec)
         if call.structured is not None:  # it ended at its grammar's stop token or max_tokens
             rec.output_toks = len(rec.token_times)
-        (self.decode_router if self.pd else self.router).release(call, done_ns)
+        (self.decode_router if self.pd and eng.spec.kv_role == "kv_consumer" else self.router).release(call, done_ns)
         del self._records[call_id]
         self._call_engine.pop(call_id, None)
-        rid = self.request_ids.get(call_id, call_id)
+        rid = self._engine_request_id(call_id, eng)
         self._call_of_rid.pop(rid, None)
-        eng.ctx.output_ids.pop(call_id + "@d" if self.pd else rid, None)
-        eng.ctx.recorded.discard(call_id + "@d" if self.pd else rid)
-        if call.session_id is not None:
+        eng.ctx.output_ids.pop(rid, None)
+        eng.ctx.recorded.discard(rid)
+        if self.max_concurrency and not rec.cancelled:
+            self._push(done_ns, ARRIVAL if self.delivery_latency_ns else CAUSED_ARRIVAL, "slot", call_id)
+        if call.session_id is not None and rec.cancelled:
+            del self._sessions[call.session_id]  # its user is gone
+        elif call.session_id is not None:
             s = self._sessions[call.session_id]
             if s.next_index < len(s.sub_requests):
                 prio = CAUSED_ARRIVAL if call.tool_wait_ns + self.delivery_latency_ns == 0 else ARRIVAL
@@ -406,6 +532,9 @@ class Coordinator:
                     # A rank only took delivery of finished KV (an offload load): vLLM
                     # promotes that request at its next schedule, right away.
                     self._start_dp_round(retry - 1)
+                else:
+                    for e in g:
+                        self._sleep_after_empty_step(e)
             return
         for e in sorted(g, key=lambda e: -e.engine_id):
             if not e.busy and e.engine_id not in self._dp_pending:
@@ -535,6 +664,7 @@ class Coordinator:
                 eng.gpu_free_at = start + ns
                 eng.batch_finish.append(eng.gpu_free_at)
                 eng.batch_reports.append(eng.ctx.last_kv_report)
+                eng.batch_ran.append(bool(ns))
                 if ns:
                     self._log_step(eng, start, ns, eng.ctx.last_shape)
             launched = bool(eng.ctx.launches)
@@ -549,7 +679,10 @@ class Coordinator:
             # transfers done) reaches the scheduler only with this output.
             reported = eng.batch_reports.popleft()
             progressed = progressed or reported
+            ran = eng.batch_ran.popleft()
             if done_at == self.now:
+                if ran and self.pd:
+                    self._replay_reports(eng)
                 self._on_step_done(_Event(self.now, STEP_DONE, 0, "step_done", (eng, outputs)))
                 if not eng.core.scheduler.has_requests():
                     if eng.batch_finish:
@@ -559,11 +692,12 @@ class Coordinator:
                     # Nothing computed or reported, and no queued batch carries
                     # a report (vLLM's loop would spin until it is applied):
                     # wait for the next event.
+                    self._sleep_after_empty_step(eng)
                     return
                 progressed = False
                 continue
             eng.busy = True
-            self._push(done_at, STEP_DONE, "step_done", (eng, outputs))
+            self._push(done_at, STEP_DONE, "step_done" if ran else "empty_done", (eng, outputs))
             return
         raise RuntimeError("async engine loop did not settle")
 
@@ -752,7 +886,7 @@ class Coordinator:
         elif self.dp_group:
             self._start_dp_round()
         for eng in self.engines:
-            if eng.busy or eng.spec.data_parallel_size > 1:
+            if eng.busy or eng.spec.data_parallel_size > 1 or self.now < eng.asleep_until:
                 continue
             sch = eng.core.scheduler
             if eng.async_sched:
@@ -783,6 +917,7 @@ class Coordinator:
             for _ in range(4):
                 self._set_step_clock(eng, gpu_free_ns=self.now)
                 outputs, executed, step_ns = eng.step()
+                eng.stepped_at = (self.now, 1 + (eng.stepped_at[1] if eng.stepped_at[0] == self.now else 0))
                 self._start_transfers(eng)
                 self._poll_when_transfers_finish(eng)
                 if executed or step_ns or not eng.ctx.last_delivered or self._replay_holds(eng):
@@ -796,6 +931,7 @@ class Coordinator:
                 # Nothing could be scheduled (e.g. KV cache full with nothing to preempt).
                 # Apply any outputs now; the engine waits for the next event.
                 self._on_step_done(_Event(self.now, STEP_DONE, 0, "step_done", (eng, outputs)))
+                self._sleep_after_empty_step(eng)
                 continue
             self._log_step(eng, self.now, step_ns, eng.ctx.last_shape)
             eng.busy = True
@@ -812,7 +948,13 @@ class Coordinator:
             return False
         # Async: when a step was just launched at this instant, the schedule logged now is that step's, not a next
         # one (a real engine blocked in a launch scheduled again only later, with the requests that arrived meanwhile).
-        launched_now = eng.async_sched and cost.k > 0 and starts[cost.k - 1] == self.now
+        # Synchronous: the same once the engine has taken as many steps at this instant as the log has (empty ones: a
+        # computed one takes time). A real loop sleeps 1 ms after an empty step; augur's own can step again at once.
+        if eng.async_sched:
+            launched_now = cost.k > 0 and starts[cost.k - 1] == self.now
+        else:
+            at, taken = eng.stepped_at
+            launched_now = at == self.now and taken >= cost.schedules_at(at)
         at = cost.next_schedule_ns(self.now + 1 if launched_now else self.now)
         if at == self.now:
             return False
@@ -834,6 +976,20 @@ class Coordinator:
             eng.wake_at = at
             self._push(at, ARRIVAL, "wake", eng)
 
+    def _sleep_after_empty_step(self, eng: SimEngine) -> None:
+        """The step computed nothing, but the next one may do something no event announces: this one preempted a request,
+        whose blocks are free now; or it left KV stores that the offload worker submits with the next step; or it reported
+        a transfer, whose room vLLM (0.36) gives to stores that waited for it. vLLM's loop sleeps 1 ms
+        (EngineCoreProc._process_engine_step), whatever happens meanwhile, and steps again.
+        Called by: _start_steps, _step_async, _start_dp_round."""
+        ctx, replay = eng.ctx, hasattr(eng.ctx.cost, "starts")  # a replay steps when the log says
+        more = not replay and ctx.offload is not None and (getattr(ctx.offload, "stores_left", False) or ctx.last_kv_report)
+        if ctx.last_preempted or more and eng.core.scheduler.has_requests():
+            eng.wake_at = self.now + EMPTY_STEP_SLEEP_NS
+            if not replay:
+                eng.asleep_until = eng.wake_at
+            self._push(eng.wake_at, ARRIVAL, "wake", eng)
+
     def _check_progress(self, eng: SimEngine, executed: bool) -> None:
         """Raise if the engine has had requests but scheduled no token for
         STALL_NS. Called by: _start_steps, _step_async (after each step)."""
@@ -854,6 +1010,8 @@ class Coordinator:
         before an engine step: now, and when the GPU work queued before it is done."""
         eng.ctx.now_ns = eng.ctx.tier_clock_ns = self.now
         eng.ctx.gpu_free_ns = gpu_free_ns
+        if eng.lmcache_server is not None:
+            eng.lmcache_server.advance(self.now)
         if self.fabric is not None:
             self.fabric.advance(self.now)  # flows other engines started at this instant count in this step
 
@@ -899,8 +1057,35 @@ class Coordinator:
                                    payload=payload, notify=True,
                                    rounding="ceil" if self.pd_link.contention == "decode" else "floor")
             else:
-                ns = self.pd_link.transfer_ns(nbytes)
-                self._push(self.now + ns, TRANSFER_DONE, "kv_pull", payload)
+                end = self.now + self.pd_link.transfer_ns(nbytes)
+                cid, src = self._cid(rid), payload[2]
+                sent = getattr(src.ctx.cost, "sent_ns", {}).get(cid) if src is not None else None
+                if sent is not None:  # replay: the prefill engine's own log says when it heard
+                    if not src.ctx.cost.reported_by_a_step(cid, sending=True):
+                        self._push(max(sent, self.now), TRANSFER_DONE, "kv_sent", (src, remote_rid))
+                    payload = (eng, rid, None, None)
+                if hasattr(eng.ctx.cost, "reported_by_a_step") and eng.ctx.cost.reported_by_a_step(cid, sending=False):
+                    eng.ctx.same_step_recvs.add(rid)  # by that step, not by the event pushed below
+                self._push(self._logged(cid, "pull_end_ns", end), TRANSFER_DONE, "kv_pull", payload)
+
+    @staticmethod
+    def _replay_reports(eng: SimEngine) -> None:
+        """Prefill/decode replay: a step that ran has ended; hand its output the transfers the log says it reported.
+        Called by: _drain, _step_async (not for empty steps)."""
+        step_done = getattr(eng.ctx.cost, "step_done", None)
+        if step_done is not None:
+            pulled, sent = step_done()
+            eng.ctx.deliver_recving.update(r for c in pulled if (r := c + "@d") in eng.core.scheduler.requests)
+            eng.ctx.deliver_sending.update(c + "@p" for c in sent)
+
+    def _logged(self, call_id: str, what: str, default: int) -> int:
+        """Prefill/decode replay: the time a decode engine's log gives for the call (ReplayCost.decode_add_ns or
+        pull_end_ns), not before now; ``default`` without one. Called by: _on_step_done, _start_transfers."""
+        for e in self.decode_engines:
+            t = getattr(e.ctx.cost, what, {}).get(call_id)
+            if t is not None:
+                return max(t, self.now)
+        return default
 
     def _advance_fabric(self) -> None:
         """Run the fabric to now; the PD pulls it finished are delivered (as a TRANSFER_DONE event would)."""
@@ -948,9 +1133,13 @@ class Coordinator:
                 elif ev.prio == TRANSFER_DONE:
                     if ev.kind == "fabric":
                         self._on_fabric_event()
+                    elif ev.kind == "kv_sent":
+                        ev.payload[0].ctx.deliver_sending.add(ev.payload[1])
                     else:
                         self._on_transfer_done(ev)
                 else:
+                    if self.pd and ev.kind == "step_done":
+                        self._replay_reports(ev.payload[0])
                     self._on_step_done(ev)
             self._start_steps()
             caused = False

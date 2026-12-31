@@ -11,9 +11,10 @@ decision is still vLLM's. Set ``AUGUR_STEP_LOG=<path>``; each process writes
 
     {"ev": "add",   "t": ns, "rid": ..., "prompt": n, "arr": Request.arrival_time}
     {"ev": "sched", "t": ns, "k": step, "tok": {rid: n}, "new": {rid: computed},
-     "pre": [rid...]}
+     "pre": [rid...], "look": [[rid, tokens]...]}
     {"ev": "upd",   "t": ns, "k": step, "out": {rid: n}, "fin": [rid...], "left": n,
-     "jobs": [id...], "recv": [rid...], "xfer": {"load": [bytes, s, n], "store": [...]}}
+     "jobs": [id...], "recv": [rid...], "sent": [rid...], "xfer": {"load": [bytes, s, n], "store": [...]}}
+    {"ev": "abort", "t": ns, "rids": [rid...]}   (requests whose client disconnected)
     {"ev": "grammar", "t": ns, "rid": ..., "dur": ns}   (a real server: the pool thread compiled a structured-output
      request's grammar from ``t`` for ``dur``; this and the request's schedule are all replay needs of it)
 
@@ -28,7 +29,7 @@ With several engines, each logs to ``<path>.e<id>.<pid>.jsonl``.
 ``t`` comes from ``CLOCK(phase)`` (monotonic ns in real vLLM; augur points it
 at its virtual clock, where an update lands at the end of its step). ``new`` holds a request's computed tokens at its first schedule,
 i.e. its prefix-cache hit. ``left`` is the number of unfinished requests after
-the update.
+the update. ``look`` (LMCache only): the lookups whose answer this schedule was the first to see, in tokens of the prompt.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from typing import Callable
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 CLOCK: Callable[[str], int] = lambda phase: time.monotonic_ns()
 
@@ -86,6 +88,10 @@ class _LoggingMixin:
         super().__init__(*args, **kwargs)
         rank = _dp_rank_of_process()
         self._engine_tag = NEXT_ENGINE_TAG if rank is None else rank
+        self._answers: list = []  # LMCache lookups answered since the last logged schedule
+        adapter = getattr(getattr(self, "connector", None), "scheduler_adapter", None)
+        if hasattr(adapter, "check_lookup_result"):
+            self._note_lookup_answers(adapter)
         if hasattr(self.structured_output_manager, "_create_grammar"):
             self._time_grammar_compiles(self.structured_output_manager)
         if rank is not None and os.environ.get("AUGUR_STEP_LOG"):
@@ -96,15 +102,33 @@ class _LoggingMixin:
         prices the wait itself, so its pool is not timed)."""
         create = manager._create_grammar
 
-        def timed(request):
+        def timed(request, *args):
             t = CLOCK("grammar")
             try:
-                return create(request)
+                return create(request, *args)
             finally:
                 log = self._logger()
                 if log and isinstance(manager.executor, ThreadPoolExecutor):
                     log.write({"ev": "grammar", "t": t, "rid": request.request_id, "dur": CLOCK("grammar") - t})
         manager._create_grammar = timed
+
+    def _note_lookup_answers(self, adapter) -> None:
+        """Keep the first answer of every lookup LMCache's connector makes: the connector asks again at each schedule."""
+        submit, check, open_ = adapter.maybe_submit_lookup_request, adapter.check_lookup_result, set()
+
+        def submitted(request_id, *args, **kwargs):
+            sent = submit(request_id, *args, **kwargs)
+            if sent:
+                open_.add(request_id)
+            return sent
+
+        def checked(request_id):
+            tokens = check(request_id)
+            if tokens is not None and request_id in open_:
+                open_.discard(request_id)
+                self._answers.append([request_id, tokens])
+            return tokens
+        adapter.maybe_submit_lookup_request, adapter.check_lookup_result = submitted, checked
 
     def _logger(self) -> _StepLog | None:
         if self._log is None:
@@ -120,6 +144,14 @@ class _LoggingMixin:
         if log:
             log.write({"ev": "add", "t": CLOCK("add"), "rid": request.request_id,
                        "prompt": request.num_prompt_tokens, "arr": request.arrival_time})
+
+    def finish_requests(self, request_ids, finished_status):
+        gone = super().finish_requests(request_ids, finished_status)
+        log = self._logger()
+        if log and gone and finished_status == RequestStatus.FINISHED_ABORTED:
+            # in the order they were freed: vLLM takes several at once from a set, and the order decides what is evicted
+            log.write({"ev": "abort", "t": CLOCK("abort"), "rids": [r.request_id for r in gone]})
+        return gone
 
     def schedule(self, *args, **kwargs):
         t = CLOCK("sched")
@@ -139,7 +171,9 @@ class _LoggingMixin:
                 "tok": dict(so.num_scheduled_tokens),
                 "new": {nr.req_id: nr.num_computed_tokens for nr in so.scheduled_new_reqs},
                 "pre": sorted(so.preempted_req_ids or ()),
+                **({"look": self._answers} if self._answers else {}),
             })
+            self._answers = []
         return so
 
     def update_from_output(self, scheduler_output, model_runner_output):
@@ -215,6 +249,8 @@ def _kv_report(model_runner_output) -> dict:
         rec["jobs"] = sorted(worker_meta.completed_jobs)
     if kvo.finished_recving:
         rec["recv"] = sorted(kvo.finished_recving)
+    if kvo.finished_sending:
+        rec["sent"] = sorted(kvo.finished_sending)
     stats = getattr(worker_meta, "transfer_stats", None)
     if stats is not None and not stats.is_empty():
         rec["xfer"] = {"load": [stats.load.bytes, stats.load.time, len(stats.load.sizes)],

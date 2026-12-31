@@ -19,6 +19,8 @@ Every line is either a flat request or an agentic session (it has
   it, e.g. ``{"json": {...schema...}}``, ``{"regex": ...}``, ``{"choice": [...]}`` or ``{"grammar": ...}``. The call
   then ends at the grammar's stop token as in vLLM, so ``output_toks`` is its ``max_tokens`` (a bound), and recorded
   outputs may be shorter than it.
+* ``cancel_after_ns`` (optional): the client gives up on the call this long after sending it (it closed the page, or
+  timed out). vLLM aborts the request as on a real disconnect; a session ends with the call it gave up on.
 
 The file is streamed: sessions are read in arrival order, and a session's
 calls are kept only until the session ends.
@@ -26,8 +28,11 @@ calls are kept only until the session ends.
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import itertools
 import json
+import os
 import random
 import re
 import zlib
@@ -39,6 +44,7 @@ import numpy as np
 # Filler ids live far above any real vocabulary, each request in its own range.
 _FILLER_BASE = 1 << 40
 _FILLER_STRIDE = 1 << 24
+_INT32_FILLER = 1 << 20  # the first filler id when ids must fit 32 bits: still above any vocabulary
 
 
 @dataclass
@@ -55,6 +61,9 @@ class Call:
     priority: int = 0  # vLLM request priority (only --scheduling-policy priority looks at it)
     recorded: bool = False  # output_ids are all recorded ids (none is filler): speculation can verify against them
     arrival_time: float | None = None  # replay only: the logged Request.arrival_time (real vLLM stamps the wall clock)
+    cancel_after_ns: int | None = None  # the client gives up this long after sending the call
+    cancel_ns: int | None = None  # when it gives up, once sent (cancel_after_ns, --request-timeout-s)
+    abort_ns: int | None = None  # replay only: when the logged engine aborted the call
     structured: dict | None = None  # vLLM StructuredOutputsParams kwargs (json | regex | choice | grammar | json_object | structural_tag)
 
 
@@ -67,6 +76,14 @@ class Session:
     shift: int = 0  # --replicate-sessions: added to every recorded token id of this copy (mod REPLICA_VOCAB)
 
 
+@functools.cache
+def _vllm_int32() -> bool:
+    """Whether the installed vLLM keeps token ids in 32 bits (looks for its token buffer without importing vLLM)."""
+    spec = importlib.util.find_spec("vllm")
+    return any(os.path.exists(os.path.join(d, "v1", "token_buffer.py")) for d in (spec.submodule_search_locations or ())) \
+        if spec else False
+
+
 class _Filler:
     """Token ids for the parts of a prompt/output the trace did not record.
 
@@ -76,22 +93,32 @@ class _Filler:
     and part, which a real vLLM server accepts; augur and a real run then
     build identical prompts whatever order calls are released in."""
 
-    def __init__(self, vocab: int | None = None) -> None:
+    def __init__(self, vocab: int | None = None, int32: bool = False) -> None:
         self._n = itertools.count()
         self.vocab = vocab
+        self._next = _INT32_FILLER if int32 else None  # int32: ids handed out one after another instead of in wide ranges
+
+    def _base(self, count: int) -> int:
+        """The first of ``count`` ids no request has yet (32-bit ones start over after 2 billion tokens)."""
+        if self._next is None:
+            return _FILLER_BASE + next(self._n) * _FILLER_STRIDE
+        if self._next + count >= 1 << 31:
+            self._next = _INT32_FILLER
+        base, self._next = self._next, self._next + count
+        return base
 
     def lazy(self, count: int, key: str):
         """The ids ``ids(count, key)`` would return, as a sequence that holds only the part being read (an output is
         read in order as the call decodes, so a call in flight need not hold all of it). Called by: make_call."""
         if self.vocab:
             return _LazyRandom(zlib.crc32(key.encode()), self.vocab, count)
-        base = _FILLER_BASE + next(self._n) * _FILLER_STRIDE
+        base = self._base(count)
         return range(base, base + count)
 
     def ids(self, count: int, key: str = "") -> list[int]:
         if self.vocab:
             return _randranges(random.Random(zlib.crc32(key.encode())), 1000, self.vocab, count)
-        base = _FILLER_BASE + next(self._n) * _FILLER_STRIDE
+        base = self._base(count)
         return list(range(base, base + count))
 
 
@@ -209,12 +236,24 @@ class Workload:
     # holds the original's records, not its own: a cluster of hundreds of engines costs no more memory per session.
     replicas: int = 1
     replica_jitter_s: float = 5.0
+    # N > 0 (--group-prefix-tokens): every session (or flat request) belongs to one of ``prefix_groups`` groups, drawn from its
+    # name, and each of its prompts starts with the group's own N tokens: the system prompt of a product or team. Copies of
+    # a session draw their own group, so sharing crosses copies, which otherwise have no token in common.
+    group_prefix_tokens: int = 0
+    prefix_groups: int = 1
+    int32_filler: bool | None = None  # filler ids fit 32 bits: LMCache and vLLM 0.34+ store them so. None: if vLLM needs it
+    growing_sessions: bool = False  # filler prompts of one session are the starts of one text, as an agent's turns are
     defer_filler: bool = False  # --workers: leave drawing a prompt's filler ids to the worker (see _Deferred)
     _filler: _Filler = field(default_factory=_Filler)
     _generated: dict = field(default_factory=dict)
+    _group_heads: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        self._filler = _Filler(self.filler_vocab)
+        if self.group_prefix_tokens < 0 or self.prefix_groups < 1:
+            raise ValueError("--group-prefix-tokens must be 0 or more and --prefix-groups at least 1")
+        if self.growing_sessions and not self.filler_vocab:
+            raise ValueError("--growing-sessions needs --filler-vocab (ids drawn by name)")
+        self._filler = _Filler(self.filler_vocab, _vllm_int32() if self.int32_filler is None else self.int32_filler)
         if self.output_tokens:
             with open(self.output_tokens) as f:
                 self._generated = {r["call_id"]: r["output_tok_ids"] for r in map(json.loads, f)}
@@ -264,6 +303,16 @@ class Workload:
                                          arrival_ns=int(d["arrival_time_ns"]))
                 n += 1
 
+    def _group_head(self, name: str) -> list[int]:
+        """The shared first tokens of the prompts of ``name`` (a session, or a flat request). Called by: make_call."""
+        if not self.group_prefix_tokens:
+            return []
+        g = zlib.crc32(name.encode()) % self.prefix_groups
+        if g not in self._group_heads:
+            self._group_heads[g] = _randranges(random.Random(zlib.crc32(f"group {g}".encode())), 1000,
+                                               self.filler_vocab or REPLICA_VOCAB, self.group_prefix_tokens)
+        return self._group_heads[g]
+
     def make_call(self, d: dict, call_id: str, session_id: str | None, index: int, arrival_ns: int,
                   shift: int = 0) -> Call:
         n_in = int(d["input_toks"])
@@ -271,11 +320,16 @@ class Workload:
         rec_in = list(d.get("input_tok_ids") or ())[:n_in]
         if shift:
             rec_in = [(t + shift) % REPLICA_VOCAB for t in rec_in]
+        head = self._group_head(session_id or call_id)
         if len(rec_in) < n_in:
+            # the first ids of a name do not depend on how many are drawn, so a longer turn starts with a shorter one
+            key = (session_id if self.growing_sessions and session_id is not None and not rec_in else call_id) + "/in"
             if self.defer_filler and self.filler_vocab:
-                rec_in = _Deferred(rec_in, call_id + "/in", n_in - len(rec_in), self.filler_vocab)
+                rec_in = _Deferred(head + rec_in, key, n_in - len(rec_in), self.filler_vocab)
             else:
-                rec_in += self._filler.ids(n_in - len(rec_in), call_id + "/in")
+                rec_in = head + rec_in + self._filler.ids(n_in - len(rec_in), key)
+        elif head:
+            rec_in = head + rec_in
         rec_out = list(d.get("output_tok_ids") or ())[:n_out] if self.recorded_outputs else []
         if shift:
             rec_out = [(t + shift) % REPLICA_VOCAB for t in rec_out]
@@ -283,6 +337,9 @@ class Workload:
         structured = d.get("structured_outputs")
         if structured is not None and not isinstance(structured, dict):
             raise ValueError(f"{call_id}: structured_outputs must be an object like {{\"json\": {{...}}}}, got {structured!r}")
+        cancel = d.get("cancel_after_ns")
+        if cancel is not None and int(cancel) <= 0:
+            raise ValueError(f"{call_id}: cancel_after_ns must be positive, got {cancel!r}")
         recorded = n_out > 0 and (len(rec_out) == n_out or bool(structured and rec_out))
         if not rec_out and n_out:
             rec_out = self._filler.lazy(n_out, call_id + "/out")
@@ -291,7 +348,7 @@ class Workload:
         return Call(call_id=call_id, session_id=session_id, index=index, arrival_ns=arrival_ns,
                     prompt_ids=rec_in, output_toks=n_out, output_ids=rec_out, recorded=recorded,
                     tool_wait_ns=int(d.get("tool_duration_ns", 0) or 0), priority=int(d.get("priority", 0) or 0),
-                    structured=structured)
+                    structured=structured, cancel_after_ns=None if cancel is None else int(cancel))
 
     def next_call(self, s: Session, arrival_ns: int) -> Call:
         i = s.next_index

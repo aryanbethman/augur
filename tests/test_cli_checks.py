@@ -11,7 +11,7 @@ import pytest
 from augur.cli import main
 
 MODEL = "Qwen/Qwen3-1.7B"
-RUN = ["--model", MODEL, "--cost", "fixed", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
+RUN = ["--model", MODEL, "--cost", "fixed", "--block-size", "16", "--num-gpu-blocks", "600", "--max-num-seqs", "16", "--max-model-len", "8192",
        "--max-num-batched-tokens", "512", "--fixed-step-ms", "8", "--step-cpu-us", "0", "--quiet"]
 
 
@@ -92,7 +92,7 @@ def test_batch_limit_flags_win_over_the_defaults(tmp_path):
 def _kv_run(workload, *args):
     r = subprocess.run([sys.executable, "-m", "augur.cli", "--model", MODEL, "--workload", workload, "--num-entries", "1",
                         "--max-model-len", "8192", "--max-num-seqs", "128", "--max-num-batched-tokens", "2048",
-                        "--mem-util", "0.85", "--quiet", *args], capture_output=True, text=True,
+                        "--mem-util", "0.85", "--block-size", "16", "--quiet", *args], capture_output=True, text=True,
                        env=dict(os.environ, VLLM_LOGGING_LEVEL="WARNING"))
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout[r.stdout.index("{"):])["num_gpu_blocks"] * 16, r.stderr
@@ -100,9 +100,10 @@ def _kv_run(workload, *args):
 
 def test_kv_size_follows_the_hardware_and_matches_real_vllm_runs(workload):
     # Real vLLM 0.33 on an RTX 4060 Ti, same model and flags (out/real/*/server.log, 7 runs without speculation):
-    # "GPU KV cache size" 84,704-87,680 tokens, the reserve moving 0.65-0.97 GiB from run to run.
+    # "GPU KV cache size" 84,704-87,680 tokens, the reserve moving 0.65-0.97 GiB from run to run; 87,680 in all 40 plain
+    # runs of Dec 26-27 (the lower ones were first starts, which compile the model, or had company on the GPU).
     tokens, err = _kv_run(workload, "--hardware", "RTX4060Ti")  # reserve measured by the profile
-    assert 84_704 <= tokens <= 87_680 and "estimated" not in err
+    assert tokens == pytest.approx(87_680, rel=0.005) and "estimated" not in err  # vLLM logs GiB with two decimals
     tokens, err = _kv_run(workload, "--hardware", "RTX4060Ti", "--cost", "fixed")  # reserve estimated, warned once
     assert 84_704 <= tokens <= 87_680 and err.count("estimated") == 1
 
@@ -112,7 +113,7 @@ def test_ngram_runs_keep_the_kv_cache_real_ngram_runs_kept(workload):
     # reserve 0.13 GiB above plain runs' (2026-11-24; before, augur gave them a plain run's KV cache).
     plain, _ = _kv_run(workload, "--hardware", "RTX4060Ti")
     ngram, _ = _kv_run(workload, "--hardware", "RTX4060Ti", "--num-speculative-tokens", "3")
-    assert 81_104 <= ngram <= 86_400
+    assert ngram == pytest.approx(86_400, rel=0.005)  # as in the later runs, with the model compiled before
     assert 0.12 * 2**30 // 1_835_008 * 16 < plain - ngram < 0.14 * 2**30 // 1_835_008 * 16  # 0.13 GiB, 1.75 MiB/block
 
 
@@ -127,7 +128,7 @@ def test_hbm_gb_overrides_the_hardware_preset_and_unknown_hardware_needs_it(work
 def test_kv_reserve_flag_overrides_the_measured_reserve(workload):
     base, _ = _kv_run(workload, "--hardware", "RTX4060Ti", "--kv-reserve-gib", "0")
     measured, _ = _kv_run(workload, "--hardware", "RTX4060Ti")
-    assert 0.85 * 2**30 // 1_835_008 * 16 < base - measured < 0.95 * 2**30 // 1_835_008 * 16  # 0.90 GiB, 1.75 MiB/block
+    assert 0.60 * 2**30 // 1_835_008 * 16 < base - measured < 0.70 * 2**30 // 1_835_008 * 16  # 0.65 GiB, 1.75 MiB/block
 
 
 def _latency(tmp_path, workload, name, *args):
@@ -138,14 +139,14 @@ def _latency(tmp_path, workload, name, *args):
         return [int(x["latency"]) for x in csv.DictReader(f)]
 
 
-def test_spec_us_per_request_slows_only_speculative_steps(tmp_path, workload):
+def test_spec_us_per_draft_token_slows_only_speculative_steps(tmp_path, workload):
     spec = ["--num-speculative-tokens", "3"]
-    base = _latency(tmp_path, workload, "base", *spec, "--spec-us-per-request", "0")
-    slow = _latency(tmp_path, workload, "slow", *spec, "--spec-us-per-request", "2000")
+    base = _latency(tmp_path, workload, "base", *spec, "--spec-us-per-draft-token", "0")
+    slow = _latency(tmp_path, workload, "slow", *spec, "--spec-us-per-draft-token", "700")
     assert sum(slow) > 1.2 * sum(base)
     # without speculation the flag has no effect
-    assert _latency(tmp_path, workload, "p0", "--spec-us-per-request", "0") == \
-        _latency(tmp_path, workload, "p2000", "--spec-us-per-request", "2000")
+    assert _latency(tmp_path, workload, "p0", "--spec-us-per-draft-token", "0") == \
+        _latency(tmp_path, workload, "p2000", "--spec-us-per-draft-token", "2000")
 
 
 def test_default_kv_size_counts_the_weights_vllm_loads(tmp_path):
@@ -166,3 +167,25 @@ def test_auto_cost_takes_the_shipped_tables_else_needs_a_fork_profile(tmp_path):
     with pytest.raises(FileNotFoundError, match="no step-time profile"):
         _pick_cost(a, (None, None))
     assert a.cost == "llmservingsim"
+
+
+def test_a_replay_refuses_a_group_prefix(capsys):
+    assert main(["--model", MODEL, "--workload", "unused", "--replay-durations", "unused", "--group-prefix-tokens", "64"]) == 2
+    assert "--group-prefix-tokens" in capsys.readouterr().err
+
+
+def test_copies_of_a_session_share_their_groups_prompt(tmp_path):
+    """One engine, 8 copies of a one-call session: only the group's 512 tokens can be found in the cache."""
+    trace = tmp_path / "s.jsonl"
+    ids = list(range(2000, 2064))
+    trace.write_text(json.dumps({"session_id": "s", "arrival_time_ns": 0,
+                                 "sub_requests": [{"input_toks": 64, "output_toks": 4, "input_tok_ids": ids}]}) + "\n")
+    def cached(*flags):
+        out = tmp_path / "o.csv"
+        r = augur("--workload", str(trace), "--replicate-sessions", "8", "--replicate-jitter-s", "60", "--output", str(out), *flags)
+        assert r.returncode == 0, r.stderr
+        with open(out) as f:
+            return sorted(int(row["cached_tokens"]) for row in csv.DictReader(f))
+    assert cached() == [0] * 8
+    assert cached("--group-prefix-tokens", "512") == [0] + [512] * 7
+    assert cached("--group-prefix-tokens", "512", "--prefix-groups", "1000") == [0] * 8

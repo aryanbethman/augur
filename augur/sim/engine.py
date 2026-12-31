@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import os
 import time
+from array import array
 from collections import deque
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,13 +19,13 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.sampling_params import RequestOutputKind, SamplingParams, StructuredOutputsParams
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.engine.core import EngineCore
 
 from augur.cost import CostModel
 from augur.sim.executor import SimContext, SimHardware, make_sim_executor
 from augur.sim.grammar import StructuredOutputsError
 from augur.sim.offload import OffloadLink, SimOffloadWorker
 from augur.sim.tiers import GIB, TierSpec, register_clock
+from augur.sim.vllm_compat import engine_core, received_by_engine, token_ids_as_vllm
 from augur.trace.workload import Call, call_id
 
 # The engine inside a synchronous step (for the step log's clock).
@@ -38,7 +40,7 @@ class EngineSpec:
     max_model_len: int | None = None
     max_num_batched_tokens: int | None = None
     max_num_seqs: int | None = None
-    block_size: int = 16
+    block_size: int | None = None  # None: vLLM's default
     enable_prefix_caching: bool = True
     enable_chunked_prefill: bool = True
     tensor_parallel_size: int = 1
@@ -64,6 +66,7 @@ class EngineSpec:
     hardware: str = ""  # simulated GPU's name, which vLLM's batch defaults also look at
     step_log_tag: bool = False  # --step-log-vllm with several engines: this engine's log is <path>.e<id>.<pid>.jsonl
     structured_tokenizer: str | None = None  # a model name or directory: serve structured outputs (vLLM's xgrammar path) with its tokenizer
+    lmcache: object | None = None  # augur.sim.lmcache.LMCacheSpec: LMCache's connector and CPU cache; its link is kv_offload_link
     kv_events: bool = False  # publish vLLM's KV cache events (BlockStored / BlockRemoved) to this engine's in-process queue
 
 
@@ -98,12 +101,12 @@ class _CompilePool:
     def __init__(self, engine: "SimEngine") -> None:
         self.engine = engine
 
-    def submit(self, fn, request) -> Future:
+    def submit(self, fn, request, *args) -> Future:
         f = _GrammarFuture()
         f.ctx = self.engine.ctx
         f.ready_ns = self.engine.grammar_ready_ns(request)
         try:
-            f.set_result(fn(request))
+            f.set_result(fn(request, *args))
         except Exception as e:  # vLLM fails only this request, from the future
             f.set_exception(e)
         return f
@@ -133,7 +136,7 @@ def default_batch_limits(hardware: str, hbm_gb: float) -> tuple[int, int]:
 
 
 class SimEngine:
-    def __init__(self, engine_id: int, spec: EngineSpec, cost: CostModel, net=None):
+    def __init__(self, engine_id: int, spec: EngineSpec, cost: CostModel, net=None, lmcache_server=None):
         self.engine_id = engine_id
         self.spec = spec
         self.ctx = SimContext(cost=cost, hardware=SimHardware(kv_cache_bytes=spec.kv_cache_bytes))
@@ -177,6 +180,8 @@ class SimEngine:
             # --kv-offloading-size cannot name secondary tiers.
             kv_offloading_size=None if tiered else spec.kv_offload_gib,
             kv_offloading_backend="native",
+            # 0.36 would size the cache from the memory it measures after warming up: augur gives it the size.
+            **({"enable_extensible_kv_cache": False} if hasattr(EngineArgs, "enable_extensible_kv_cache") else {}),
         )
         self.ctx.defer_cost = spec.data_parallel_size > 1
         if spec.speculative:
@@ -190,8 +195,16 @@ class SimEngine:
         self.vllm_config = args.create_engine_config(usage_context=usage_context)
         from augur.verify import hooks as vllm_hooks
         vllm_hooks.NEXT_ENGINE_TAG = engine_id if spec.step_log_tag else None
-        self.core = EngineCore(self.vllm_config, executor_class=self.vllm_config.parallel_config.distributed_executor_backend,
-                               log_stats=False)
+        lmcache_client = None
+        if lmcache_server is not None:
+            from augur.sim.lmcache import ReplayClient
+            lmcache_client = ReplayClient(lmcache_server, cost) if hasattr(cost, "lookups") else lmcache_server.client()
+        connecting = nullcontext()
+        if lmcache_client is not None:
+            from augur.sim.lmcache import SimLMCacheWorker, clients_from
+            connecting = clients_from(lmcache_client)
+        with connecting:
+            self.core = engine_core(self.vllm_config)
         self.max_model_len = self.vllm_config.model_config.max_model_len
         sc = self.vllm_config.speculative_config
         if sc is not None and sc.method in ("eagle", "eagle3", "mtp") and not hasattr(cost, "durations"):
@@ -219,6 +232,11 @@ class SimEngine:
             self.ctx.offload = SimOffloadWorker(spec.kv_offload_link, self.ctx.kv_block_bytes,
                                                 replay_done_ns=getattr(cost, "kv_done", None), net=net,
                                                 replay_same_step=getattr(cost, "reported_this_step", None))
+        if lmcache_client is not None:
+            # As above: the connector's scheduler half is LMCache's, this is its worker half and the server's copies.
+            lmcache_client.bytes_per_token = self.ctx.kv_block_bytes * spec.tensor_parallel_size // self.vllm_config.cache_config.block_size
+            self.ctx.offload = SimLMCacheWorker(lmcache_client, spec.kv_offload_link, spec.tensor_parallel_size)
+        self.lmcache_server = lmcache_server
         self.busy = False
         self.admitting = 0  # calls routed here that are still in the API server (--frontend-latency-ms)
         self.xfer_wake_at: int | None = None  # offload: the poll already queued for a finishing transfer
@@ -228,24 +246,43 @@ class SimEngine:
         self.gpu_free_at = 0  # async: when the GPU stream finishes its queued batches
         self.batch_finish: "deque[int]" = deque()  # async: finish time per queued batch, FIFO
         self.batch_reports: "deque[bool]" = deque()  # async: per queued batch, its KV connector worker reported something
+        self.stepped_at: tuple[int, int] = (-1, 0)  # sync: the instant of its last step, and how many it took then
+        self.batch_ran: deque[bool] = deque()  # and whether it computed anything
         self.sched_cpu_s = 0.0
         self.steps = 0
         # Only for --lss-idle-quantum (diagnostic): when this engine went idle,
         # and the wake-up already queued.
         self.idle_since: int | None = None
         self.wake_at: int | None = None
+        self.asleep_until = 0  # its loop sleeps after some empty steps (Coordinator._sleep_after_empty_step)
         self.step_log: list[tuple] | None = None  # (start_ns, dur_ns, total, prefill_tokens, n_decode, n_prefill)
 
-    def block_hasher(self, token_ids) -> list:
+    def block_hasher(self, token_ids, earlier: tuple | None = None) -> tuple[list, tuple | None]:
         """The prompt's block hashes as this engine's KV events name them: vLLM's own request block hasher
-        (chained, over full blocks). Empty when prefix caching is off. Called by: router.KvAware."""
+        (chained, over full blocks). Empty when prefix caching is off. Also returns what to pass as ``earlier`` with a
+        later prompt of the same session: if that one starts with this one's blocks, only the rest is hashed.
+        Called by: router.KvAware."""
         hasher = self.core.request_block_hasher
         if hasher is None:
-            return []
+            return [], None
         from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-        req = SimpleNamespace(all_token_ids=list(token_ids), num_tokens=len(token_ids), block_hashes=[],
+        ids, width = token_ids_as_vllm(token_ids), 8 * self.vllm_config.cache_config.block_size
+        raw = array("Q", token_ids).tobytes()
+        known, chain = [], []
+        if earlier is not None:
+            names, start, last = earlier
+            if len(raw) >= len(names) * width and hash(raw[:len(names) * width]) == start:
+                known, chain = list(names), [last] * len(names)  # vLLM reads how many there are, and the last one
+        req = SimpleNamespace(all_token_ids=ids, _all_token_ids=ids, num_tokens=len(token_ids), block_hashes=chain,
                               mm_features=None, lora_request=None, cache_salt=None, prompt_embeds=None)
-        return [maybe_convert_block_hash(h) for h in hasher(req)]
+        fresh = hasher(req)
+        last = fresh[-1] if fresh else chain[-1] if chain else None
+        known += [maybe_convert_block_hash(h) for h in fresh]
+        if not known or len(known) != len(raw) // width:
+            return known, None
+        # vLLM's default names are 64-bit integers: as arrays, those of 51,200 sessions fit in memory
+        names = array("Q", known) if isinstance(known[0], int) else known
+        return known, (names, hash(raw[:len(known) * width]), last)
 
     def take_kv_events(self) -> list:
         """The KV events vLLM published since the last call, in order. Called by: Coordinator._on_step_done."""
@@ -256,13 +293,16 @@ class SimEngine:
     @staticmethod
     def _kv_transfer_config(engine_id: int, spec: EngineSpec, clock_key: str):
         from vllm.config import KVTransferConfig
+        if spec.lmcache is not None:
+            from augur.sim.lmcache import connector_config
+            return KVTransferConfig(**connector_config(spec.lmcache))
         offload = None
         if spec.kv_offload_tiers:
             # vLLM's OffloadingConnector with its tiering spec (augur's variant:
             # no /dev/shm buffer) and augur's simulated secondary tiers.
             extra = {"cpu_bytes_to_use": int(spec.kv_offload_gib * GIB),
                      "spec_name": "SimTieringOffloadingSpec", "spec_module_path": "augur.sim.tiers",
-                     "secondary_tiers": [t.tier_config(clock_key) for t in spec.kv_offload_tiers]}
+                     "secondary_tiers": [t.tier_config(clock_key, engine_id, f"pool-{id(spec)}") for t in spec.kv_offload_tiers]}
             offload = {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
         elif spec.kv_offload_gib and spec.kv_role is not None:
             extra = {"cpu_bytes_to_use": int(spec.kv_offload_gib * GIB)}
@@ -300,8 +340,9 @@ class SimEngine:
         return f"augur-{self.engine_id}"
 
     def load(self) -> int:
-        s = self.core.scheduler
-        return len(s.waiting) + len(s.running) + self.admitting
+        """Calls routed here and not finished, as a router in front counts them: vLLM's own running and waiting ones
+        (those holding or waiting for KV from a connector too) and those still in the API server."""
+        return sum(self.core.scheduler.get_request_counts()) + self.admitting
 
     def grammar_ready_ns(self, request) -> int:
         """When the pool finishes compiling this request's grammar. A replay of a real run takes it from the log (the
@@ -338,6 +379,7 @@ class SimEngine:
             sp.verify(self.vllm_config.model_config, self.vllm_config.speculative_config,
                       self.vllm_config.structured_outputs_config, mgr.tokenizer)
             sp.update_from_generation_config(self._generation_config, mgr.tokenizer.eos_token_id)
+            received_by_engine(sp)
         rid = request_id or call.call_id
         if not self.core.scheduler.get_num_unfinished_requests():
             self.last_progress_ns = now_ns
@@ -352,6 +394,13 @@ class SimEngine:
             self.ctx.recorded.add(rid)
         r, wave = self.core.preprocess_add_request(req)
         self.core.add_request(r, wave)
+
+    def abort(self, request_id: str) -> None:
+        """The client of this request is gone: vLLM's own abort (EngineCore.abort_requests, the ABORT message of a real
+        server). Called by: Coordinator._on_abort."""
+        self.core.abort_requests([request_id])
+        self.ctx.output_ids.pop(request_id, None)
+        self.ctx.recorded.discard(request_id)
 
     def step(self):
         _stepping[0] = self

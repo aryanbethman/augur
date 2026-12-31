@@ -29,8 +29,8 @@ def test_augur_bench_is_a_command():
     assert "cannot load the tokenizer" in r.stderr and "--workload" not in r.stderr
 
 
-def test_bench_refuses_max_concurrency_it_cannot_model():
-    r = bench_cli("--max-concurrency", "8")
+def test_bench_refuses_a_cap_of_zero():
+    r = bench_cli("--max-concurrency", "0")
     assert r.returncode == 2
     assert "--max-concurrency" in r.stderr and "Traceback" not in r.stderr
 
@@ -49,7 +49,7 @@ def test_bench_removes_its_working_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "_arrival_offsets", lambda requests, args: [])
     monkeypatch.setattr(bench, "_run", failed_run)
     assert bench.main(["--model", "m", "--dataset-name", "random", "--num-prompts", "1"]) == 3
-    assert seen == [True] and list(tmp_path.iterdir()) == []
+    assert seen == [True] and list(tmp_path.glob("augur-bench-*")) == []  # vLLM may leave a folder of its own
 
 
 def test_bench_step_logs_hold_the_reported_run_only(monkeypatch):

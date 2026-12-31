@@ -41,8 +41,16 @@ def load(name):
         return json.load(f)
 
 
+def interpolated(cost, shape):
+    """Whether augur prices the step's decodes between two profiled query lengths, where the fork takes the nearer one
+    (test_a_draft_length_between_profiled_ones_... checks augur's rule)."""
+    q = max((s.num_new for s in shape.seqs if s.is_decode), default=1)
+    return any(len(by_q) > 1 and q not in by_q for by_q in cost._attn.values())
+
+
 def mismatches(cost, rows):
-    return [(r[:5], r[5], got) for r in rows if (got := cost.step_ns(shape_from_row(r))) != r[5]]
+    return [(r[:5], r[5], got) for r in rows
+            if (got := cost.step_ns(shape_from_row(r))) != r[5] and not interpolated(cost, shape_from_row(r))]
 
 
 @pytest.mark.parametrize("name", FILES)
@@ -55,18 +63,18 @@ def test_regression_exact(name):
     if tp > 1:
         prm = d["params"]
         assert len(d["workload"]) == 1000 and len(d["random"]) == 1000
-        cost = TableCost(path, **{k: prm[k] for k in ("link_bw", "link_latency_ns", "npu_mem_bw", "cpu_mem_bw",
+        cost = TableCost(path, lss_lookup=True, **{k: prm[k] for k in ("link_bw", "link_latency_ns", "npu_mem_bw", "cpu_mem_bw",
                                                       "cpu_mem_latency_ns")})
         assert cost.tp == tp
         assert mismatches(cost, d["workload"]) == []
         assert mismatches(cost, d["random"]) == []
         return
     assert len(d["workload"]) > 1000 and len(d["random"]) >= 3000
-    cost = TableCost(path)
+    cost = TableCost(path, lss_lookup=True)
     assert mismatches(cost, d["workload"]) == []
     assert mismatches(cost, d["random"]) == []
     cv = d["cpu_variant"]
-    other = TableCost(path, cpu_mem_bw=cv["cpu_mem_bw"], cpu_mem_latency_ns=cv["cpu_mem_latency_ns"])
+    other = TableCost(path, cpu_mem_bw=cv["cpu_mem_bw"], cpu_mem_latency_ns=cv["cpu_mem_latency_ns"], lss_lookup=True)
     assert mismatches(other, cv["rows"]) == []
 
 
@@ -77,7 +85,27 @@ def test_prices_hold_when_the_caches_fill(monkeypatch):
     path = bundled_profile(d["hardware"], d["model"], 1, d.get("variant", "bf16"))
     monkeypatch.setattr(tables, "CACHE_MAX", 7)
     rows = d["workload"][:300] + d["random"][:300]
-    assert mismatches(TableCost(path), rows + rows) == []
+    assert mismatches(TableCost(path, lss_lookup=True), rows + rows) == []
+
+
+def test_steps_beyond_the_profile_are_counted_without_growing_memory(monkeypatch):
+    # The keys of such steps live as long as their prices: at scale every step of a long run can be a new shape.
+    import augur.cost.tables as tables
+    monkeypatch.setattr(tables, "CACHE_MAX", 7)
+    cost = TableCost(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B"))
+    shapes = [StepShape([SeqWork(1, 10**6 + 16 * i, True)]) for i in range(50)]
+    for s in shapes + shapes:
+        cost.step_ns(s)
+    assert cost.steps_beyond_profile == cost.steps == 100
+    assert len(cost._beyond) <= 7
+
+
+def fork_has(path, d):
+    """Whether the fork's attention.csv is the one the profile was made from."""
+    src = json.loads(gzip.decompress(path.read_bytes()))["provenance"]["source_sha256"]["attention.csv"]
+    csv = os.path.join(FORK, "profiler", "perf", d["hardware"], d["model"], d.get("variant", "bf16"), "tp1", "attention.csv")
+    with open(csv, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest() == src
 
 
 @needs_fork
@@ -86,7 +114,10 @@ def test_live_against_fork(name):
     from augur.cost.llmservingsim import LLMServingSimCost
     d = load(name)
     ref = LLMServingSimCost(FORK, d["hardware"], d["model"])
-    cost = TableCost(bundled_profile(d["hardware"], d["model"]))
+    path = bundled_profile(d["hardware"], d["model"])
+    if not fork_has(path, d):
+        pytest.skip("this checkout of the fork has older measurements than the profile")
+    cost = TableCost(path, lss_lookup=True)
     shapes = list(random_shapes(random.Random(987654321), 3000))
 
     def price(c, s):  # a MoE step beyond the fork's component tables (2048 tokens): the fork raises, the table refuses
@@ -95,7 +126,7 @@ def test_live_against_fork(name):
         except (ValueError, OutsideRegime):
             return "refused"
     bad = [(s, price(ref, s), price(cost, s)) for s in shapes]
-    bad = [b for b in bad if b[1] != b[2]]
+    bad = [b for b in bad if b[1] != b[2] and not interpolated(cost, b[0])]
     assert bad == []
 
 
@@ -105,7 +136,7 @@ def test_live_against_fork_tp2():
     from augur.cost.llmservingsim import LLMServingSimCost
     ref = LLMServingSimCost(FORK, "RTXPRO6000", "meta-llama/Llama-3.1-8B", tp=2, cluster_config=TP2_CONFIG)
     cost = TableCost(bundled_profile("RTXPRO6000", "meta-llama/Llama-3.1-8B", 2), link_bw=16, link_latency_ns=20000,
-                     npu_mem_bw=1597, cpu_mem_bw=256, cpu_mem_latency_ns=0)
+                     npu_mem_bw=1597, cpu_mem_bw=256, cpu_mem_latency_ns=0, lss_lookup=True)
     shapes = list(random_shapes(random.Random(424242), 150))
     bad = [(s, ref.step_ns(s), cost.step_ns(s)) for s in shapes]
     assert [b for b in bad if b[1] != b[2]] == []
@@ -117,8 +148,8 @@ def test_whole_run_is_identical_tp2(tmp_path):
     out = {}
     for cost in ("tables", "llmservingsim"):
         out[cost] = tmp_path / f"{cost}.csv"
-        subprocess.run([sys.executable, "-m", "augur.cli", "--cost", cost, "--hardware", "RTXPRO6000",
-                        "--model", "meta-llama/Llama-3.1-8B", "--tp", "2", "--hbm-gb", "96",
+        subprocess.run([sys.executable, "-m", "augur.cli", "--block-size", "16", "--cost", cost, "--hardware", "RTXPRO6000",
+                        "--lss-loop-compat", "--model", "meta-llama/Llama-3.1-8B", "--tp", "2", "--hbm-gb", "96",
                         "--lss-cluster-config", TP2_CONFIG, "--max-num-seqs", "128", "--max-num-batched-tokens", "2048",
                         "--workload", os.path.join(FORK, "workloads", "sharegpt-llama-3.1-8b-300-sps10.jsonl"),
                         "--num-entries", "80", "--quiet", "--output", str(out[cost])],
@@ -133,10 +164,10 @@ def test_whole_run_is_identical(tmp_path):
     out = {}
     for cost in ("tables", "llmservingsim"):
         out[cost] = tmp_path / f"{cost}.csv"
-        subprocess.run([sys.executable, "-m", "augur.cli", "--cost", cost, "--hardware", "RTX4060Ti",
-                        "--model", "Qwen/Qwen3-1.7B", "--num-gpu-blocks", "1200", "--max-model-len", "8192",
+        subprocess.run([sys.executable, "-m", "augur.cli", "--block-size", "16", "--cost", cost, "--hardware", "RTXPRO6000",
+                        "--lss-loop-compat", "--model", "meta-llama/Llama-3.1-8B", "--num-gpu-blocks", "1200", "--max-model-len", "8192",
                         "--max-num-seqs", "32", "--max-num-batched-tokens", "1024", "--no-recorded-outputs",
-                        "--workload", os.path.join(FORK, "workloads", "sharegpt-qwen3-32b-300-sps10.jsonl"),
+                        "--workload", os.path.join(FORK, "workloads", "sharegpt-llama-3.1-8b-300-sps10.jsonl"),
                         "--num-entries", "80", "--quiet", "--output", str(out[cost])],
                        check=True, env=dict(os.environ, VLLM_LOGGING_LEVEL="WARNING"),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -303,3 +334,93 @@ def test_astra_runs_in_a_private_directory(monkeypatch):
     assert not os.path.exists(os.path.join(FORK, "serving", "tmp__mem", "remote_mem.json"))
     left = [d for d, _, files in os.walk(os.path.join(cost.oracle.workdir, "workload")) if files]
     assert all(d.endswith("event_handler") for d in left), left  # a run's round graphs are deleted after it
+
+
+def test_a_draft_length_between_profiled_ones_is_priced_on_the_line_through_them():
+    cost = TableCost(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B"))  # attention at 1, 2 and 4 tokens per decode
+    for args in ((0, 0, 32, 2000, 2000), (512, 256, 32, 2000, 5000)):
+        t1, t2, t3, t4, t6 = (cost._attention_ns("attention", *args, q) for q in (1, 2, 3, 4, 6))
+        assert t1 < t2 < t4
+        assert abs(t3 - (t2 + t4) / 2) <= 1 and abs(t6 - (2 * t4 - t2)) <= 1
+
+
+# ---- decode counts measured beside a prefill and alone differ -------------------------------------------------
+
+def uneven_grid():
+    """Decodes alone at 1, 64, 72, 80, 91 and 128 requests, beside a 256-token chunk only at 1, 64 and 91."""
+    from augur.cost.tables import _Attention
+    ns = lambda pc, n: [[1000 * n + 10 * pc] * 2]  # noqa: E731 - a plane: 1 us a decode, 10 ns a prefill token
+    slices = [{"pc": 0, "nd": n, "kd": 0, "kp": [0.0], "ns": ns(0, n)} for n in (1, 64, 72, 80, 91, 128)]
+    slices += [{"pc": pc, "nd": n, "kd": 0, "kp": [16.0], "ns": ns(pc, n)} for pc in (256, 512) for n in (0, 1, 64, 91)]
+    return {"kd_axes": [[512, 1024]], "slices": slices}, _Attention
+
+
+@pytest.mark.parametrize("n", [1, 64, 70, 72, 85, 91, 100, 127])
+def test_mixed_steps_interpolate_between_the_decode_counts_measured_beside_a_prefill(n):
+    """Regression (2026-12-27): a decode count measured only without a prefill took the nearest measured pair instead, so 72
+    decodes beside a chunk cost what 64 do and 127 what 91 do (real steps: up to 18 ms longer)."""
+    spec, Attention = uneven_grid()
+    assert Attention(spec).lookup(256, 16.0, n, 600) == 1000 * n + 2560
+    assert Attention(spec).lookup(384, 16.0, n, 600) == 1000 * n + 3840
+
+
+def test_llmservingsims_own_lookup_stays_available():
+    spec, Attention = uneven_grid()
+    lss = Attention(spec, lss_lookup=True)
+    assert lss.lookup(256, 16.0, 72, 600) == 64000 + 2560 and lss.lookup(256, 16.0, 127, 600) < 1000 * 110
+
+
+def _decodes(*kv, shared=0):
+    return StepShape(seqs=tuple(SeqWork(num_new=1, num_computed_before=k, is_decode=True, shared_kv=shared * (i > 0))
+                                for i, k in enumerate(kv)))
+
+
+def _with(tmp_path, name, **entries):
+    p = json.loads(gzip.decompress(bundled_profile("RTX4060Ti", "Qwen/Qwen3-1.7B").read_bytes()))
+    p.pop("decode_attention", None)
+    p.pop("decode_step", None)
+    p["shared_kv"].pop("long", None)
+    p.update({k: v for k, v in entries.items() if k != "long"})
+    if "long" in entries:
+        p["shared_kv"]["long"] = entries["long"]
+    out = tmp_path / f"{name}.json.gz"
+    out.write_bytes(gzip.compress(json.dumps(p).encode()))
+    return p, out
+
+
+def test_decodes_alone_are_priced_from_their_own_table(tmp_path):
+    entry = {"counts": [1, 2, 4], "ns": [[[0, 1000], [100, 1100]], [[0, 1000], [200, 2200]], [[0, 1000], [400, 4400]]],
+             "uneven": [[0, 0], [0.5, 1.0], [0.0, 0.0]]}
+    p, path = _with(tmp_path, "d", decode_attention=entry)
+    cost, layer = TableCost(path), next(iter(p["attention"]))
+    at = lambda *kv: cost._pricer(cost._batch_key(_decodes(*kv)), len(kv), len(kv))(layer)
+    assert at(500) == 600 and at(500, 500) == 1200 and at(500, 500, 500) == 1800  # three: half way between two and four
+    # uneven: + 0.5 * (E(max) - E(mean)) + 1.0 * (the longer half's 800 of 1,000 tokens less an even 500, a share of 0.3) * E(mean)
+    assert at(200, 800) == round(1200 + 0.5 * (1800 - 1200) + 0.3 * 1200)
+    mixed = StepShape(seqs=_decodes(500, 500).seqs + (SeqWork(num_new=64, num_computed_before=0, is_decode=False),))
+    assert cost.step_ns(mixed) == TableCost(_with(tmp_path, "plain")[1]).step_ns(mixed)  # a prefill beside them: as before
+    assert TableCost(path, lss_lookup=True).step_ns(_decodes(500, 500)) == TableCost(_with(tmp_path, "p2")[1], lss_lookup=True).step_ns(_decodes(500, 500))
+
+
+def test_long_contexts_share_with_their_own_slope(tmp_path):
+    long = {"nd": [2, 4], "slope": [[[8192, 16384], [0.6, 0.0]], [[8192], [0.6]]]}
+    cost = TableCost(_with(tmp_path, "l", long=long)[1])
+    short = TableCost(_with(tmp_path, "s")[1])
+    assert cost._shared_scale(2, 2 * 4096, 2048) == short._shared_scale(2, 2 * 4096, 2048)
+    assert cost._shared_scale(2, 2 * 8192, 8192) == pytest.approx(1 - 0.6 * 0.5)
+    assert cost._shared_scale(2, 2 * 16384, 16384) == 1.0
+    assert cost._shared_scale(4, 4 * 16384, 32768) == pytest.approx(1 - 0.6 * 0.5)
+    mid = cost._shared_scale(2, 2 * 6000, 6000)
+    assert min(short._shared_scale(2, 12000, 6000), 0.7) <= mid <= max(short._shared_scale(2, 12000, 6000), 0.7)
+
+
+def test_whole_decode_steps_shift_only_steps_of_decodes_alone(tmp_path):
+    whole = {"kv": [100, 500], "counts": [[1, 4], [1, 4]], "ns": [[0, -300], [0, -900]]}
+    cost, plain = TableCost(_with(tmp_path, "w", decode_step=whole)[1]), TableCost(_with(tmp_path, "p")[1])
+    less = lambda *kv: plain.step_ns(_decodes(*kv)) - cost.step_ns(_decodes(*kv))
+    assert (less(100), less(*[100] * 4), less(*[500] * 4), less(*[300] * 4)) == (0, 300, 900, 600)
+    assert less(*[9000] * 4) == 900 and less(*[500] * 9) == 900 and less(500, 500) == 300  # ends hold; linear in between
+    mixed = StepShape(seqs=_decodes(100, 100, 100, 100).seqs + (SeqWork(num_new=64, num_computed_before=0, is_decode=False),))
+    assert cost.step_ns(mixed) == plain.step_ns(mixed)
+    drafts = StepShape(seqs=tuple(SeqWork(num_new=3, num_computed_before=100, is_decode=True) for _ in range(4)))
+    assert cost.step_ns(drafts) == plain.step_ns(drafts)
