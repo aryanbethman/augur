@@ -1677,8 +1677,10 @@ the imbalance rule held (one engine more than 64 calls and 1.5 times above the e
   With 8 and 16 prompts most of it comes from calls sent away from their prefix, which compute 5,500 to 7,500 new tokens instead of about 650. With 4 it is the queue on the few engines that follow a prompt.
   The others wait too (597 to 658 ms instead of about 410), probably behind those long prefills.
 - **Sessions per prompt alone do not decide it.** At 4,096 GPUs (1,024 engines) 16 prompts, again 800 sessions each, give 1,117 ms: the rule held for 18.7% of the calls, over the first 4 minutes, and hits fell to 86.9%.
-  64 prompts (200 each) give 1,323 and 1,313 ms with two router seeds (rule 14.8 and 13.6%). At both sizes the slow cases are those where the rule holds for minutes; what makes it end early at 1,024 GPUs with 4 prompts is not known,
-  and the rule was not counted in the 16,384-GPU run with 64 prompts (738 ms).
+  64 prompts (200 each) give 1,323 and 1,313 ms with two router seeds (rule 14.8 and 13.6%). At 16,384 GPUs (4,096 engines) 64 prompts, 800 each, give 738 ms:
+  the rule held for 5.7% of the calls, nearly all in the first 90 s. So at every size the slow cases are those where the rule holds for minutes, and TTFT rises with its share of the calls (800 sessions each: 2.4, 5.7 and 18.7% give 600, 738 and 1,117 ms).
+  The rule compares the busiest engine with the emptiest of the whole cluster, so one overloaded engine turns prefix routing off for all of them; in these runs one engine got 1,117 to 1,244 calls, the next about 300 to 350.
+  Why that engine stays above the limit for minutes in one run and not in another is not known.
 - So the default against kv-aware at one size and number of prompts says little about another.
 
 **Where the shared-KV price is wrong, and two corrections that were not adopted (2026-12-29).** In the step logs of these router runs, steps of decodes that share
