@@ -1679,7 +1679,7 @@ the imbalance rule held (one engine more than 64 calls and 1.5 times above the e
 - **Sessions per prompt alone do not decide it.** At 4,096 GPUs (1,024 engines) 16 prompts, again 800 sessions each, give 1,117 ms: the rule held for 18.7% of the calls, over the first 4 minutes, and hits fell to 86.9%.
   64 prompts (200 each) give 1,323 and 1,313 ms with two router seeds (rule 14.8 and 13.6%). At 16,384 GPUs (4,096 engines) 64 prompts, 800 each, give 738 ms:
   the rule held for 5.7% of the calls, nearly all in the first 90 s. So at every size the slow cases are those where the rule holds for minutes, and TTFT rises with its share of the calls (800 sessions each: 2.4, 5.7 and 18.7% give 600, 738 and 1,117 ms).
-  The rule compares the busiest engine with the emptiest of the whole cluster, so one overloaded engine turns prefix routing off for all of them; in these runs one engine got 1,117 to 1,244 calls, the next about 300 to 350.
+  The rule compares the busiest engine with the emptiest of the whole cluster, so one overloaded engine turns prefix routing off for all of them; in the two larger runs one engine got 1,244 and 1,117 calls, the next 300 and 351 (with 4 prompts at 1,024 GPUs three got 864 to 1,076).
   Why that engine stays above the limit for minutes in one run and not in another is not known.
 - So the default against kv-aware at one size and number of prompts says little about another.
 
