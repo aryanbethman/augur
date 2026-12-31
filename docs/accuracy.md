@@ -1663,7 +1663,9 @@ the imbalance rule held (one engine more than 64 calls and 1.5 times above the e
 
 - **kv-aware hardly changes:** 402 to 426 ms (one seed), p99 1,353 to 1,705 ms, hits 94.5 to 94.7%, over a range in which the default's mean goes from 543 to 1,131.
 - **At this size the default is worst in the middle,** at 100 to 400 sessions per prompt. With 50 no engine gets busy enough for the rule. With 800 or more it holds at once, while sessions are short: it spreads them over all engines,
-  and they stay there. In between it holds for minutes in the busy part of the run and sends long sessions away from their prefix. That the rule causes the slow calls is read from the counts, not tested by changing it.
+  and they stay there. In between it holds for minutes in the busy part of the run and sends long sessions away from their prefix.
+- **The rule rescues the default, it is not what makes it slow.** Switched off (threshold 1,000,000 calls, router seed 0), every prompt stays on one engine and calls queue there without end: mean TTFT 15.5 s with 32 prompts, 151 s with 16, 434 s with 8,
+  988 s with 4 and 2,073 s with 2, against 0.6 to 1.1 s with the rule. A tighter rule (thresholds 4 and 1.0, first table) does worse as well: 1,195 ms with 64 prompts, 856 with 4.
 - **Sessions per prompt alone do not decide it.** At 4,096 GPUs (1,024 engines) 16 prompts, again 800 sessions each, give 1,117 ms: the rule held for 18.7% of the calls, over the first 4 minutes, and hits fell to 86.9%.
   64 prompts (200 each) give 1,323 and 1,313 ms with two router seeds (rule 14.8 and 13.6%). At both sizes the slow cases are those where the rule holds for minutes; what makes it end early at 1,024 GPUs with 4 prompts is not known,
   and the rule was not counted in the 16,384-GPU run with 64 prompts (738 ms).

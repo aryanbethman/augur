@@ -125,7 +125,7 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
    (`--group-prefix-tokens`, `--prefix-groups`), nine routers are compared on it at 16 engines, and the default router's collapse with one system
    prompt is shown on two real engines (docs/accuracy.md section 11). At 1,024, 4,096 and 16,384 simulated GPUs kv-aware
    beats the default in every case. Open: augur is 1-11% too fast in the real runs;
-   whether the overload rule itself makes the default slow (change it and compare). The router tables used API-server times from
+   which calls of the default router are slow (running; its overload rule is a rescue: without it mean TTFT is 15 s to 35 minutes). The router tables used API-server times from
    before their correction, so they are run again: [x] 1,024 and [x] 4,096 GPUs (2026-12-30: kv-aware's mean TTFT 26% lower with 50 sessions per
    prompt at both sizes); [x] 16,384 GPUs (2026-12-31: 27% lower). [x] 800 against 200 sessions per prompt (2026-12-31): at 1,024 GPUs the default is worst at 100 to 400, where its overload rule holds for minutes; at 4,096 GPUs 800 are slow too (1,117 ms), so sessions per prompt alone do not decide it. [ ] Count the rule at 16,384 GPUs with 64 prompts (queued). [x] kv-aware at the same points: flat, 402 to 426 ms.
 7. **The shared-prompt price: closed as a known limit (2026-12-29).** The saving is too large beside prefill chunks and too small for large batches of unequal context; the two mostly cancel. Both causes are measured,
