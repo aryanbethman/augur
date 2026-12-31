@@ -40,10 +40,14 @@ jobs:
           P
       - name: Test
         run: |
-          .venv/bin/python -m pytest --collect-only -q | grep '::' > ids
+          # an error's text as a note on the run: readable without opening the log
+          note() { echo "::error::$(tail -c 3500 "$1" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
+          .venv/bin/python -m pytest --collect-only -q > collected 2>&1 || { cat collected; note collected; exit 1; }
+          grep '^tests/.*::' collected > ids
           # deal the tests out in runs of four, so that neighbours keep sharing their fixtures
           awk -v n="$SHARDS" -v s="${{ matrix.shard }}" 'int((NR-1)/4) % n == s' ids > mine
-          .venv/bin/python -m pytest -q --durations=5 @mine
+          set -o pipefail
+          .venv/bin/python -m pytest -q --durations=5 @mine 2>&1 | tee out.txt || { grep -E '^(FAILED|ERROR|E  )' out.txt > failed; note failed; exit 1; }
 
   docker:
     runs-on: ubuntu-latest
@@ -58,5 +62,5 @@ jobs:
         run: |
           docker run --rm augur bench --model Qwen/Qwen3-1.7B --dataset-name random \
             --random-input-len 1024 --random-output-len 128 --num-prompts 30 --request-rate 6 --ignore-eos --seed 0 \
-            --hardware RTX4060Ti --num-gpu-blocks 5300 --max-num-seqs 128 | tee report
-          grep -q "Mean TTFT" report
+            --hardware RTX4060Ti --num-gpu-blocks 5300 --max-num-seqs 128 2>&1 | tee report
+          grep -q "Mean TTFT" report || { echo "::error::$(tail -c 3500 report | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
