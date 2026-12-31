@@ -73,7 +73,8 @@ Report each run's busy share, mean batch against the real run's, and start-up CP
 
 **Needed before others use it or the paper goes out**
 - [ ] A LICENSE: there is none in the repository, so nobody may legally reuse it. The owners choose.
-- [ ] CI has never run (it starts on `main` and on pull requests) and the Docker image was never built.
+- [x] CI runs on `main` and on pull requests: the suite on vLLM 0.33 and 0.36, and the Docker image built and tried on the README's
+  example. All nine jobs passed on pull request 7 (2026-12-31).
 - Also needed for the paper, listed below: the H100 profile for long contexts (item 12; 96-99.9% of the steps in the large runs are extrapolated today).
 
 The order of work agreed on 2026-12-29 is done.
@@ -136,8 +137,8 @@ step. Compiling vLLM's scheduler with Cython was tried and gave 5-7% (not adopte
 ## 3. Standalone and reusable
 
 10. [~] **Install and run anywhere.** Done: no GPU or driver needed, vLLM 0.33 to 0.36, `scripts/setup_fork.sh`, a Dockerfile
-   and a CI workflow. The setup script was run from scratch; the Docker build and the workflow were not. Open: a LICENSE (the
-   owner's choice).
+   and a CI workflow. The setup script was run from scratch, and CI runs the tests and builds the image on GitHub's
+   machines, which have no driver. Open: a LICENSE (the owners' choice).
 11. [ ] **An unreleased vLLM on day one:** a release candidate or an open pull request run without changes to augur.
 
 ## 4. Needs rented GPUs
