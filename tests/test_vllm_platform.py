@@ -2,8 +2,11 @@
 
 import json
 import os
+import struct
 import subprocess
 import sys
+
+from augur.vllm_platform import _stand_in_libcuda
 
 # What such a machine does, on any machine: vLLM finds no device, and the first library that needs libcuda does not load.
 # The driver's own libcuda is not loaded yet at that point, so augur's stand-in is what vLLM's libraries then get.
@@ -37,3 +40,11 @@ def run(prefix, workload, out):
 
 def test_runs_the_same_without_an_nvidia_driver(workload, tmp_path):
     assert run(["-c", NO_DRIVER], workload, tmp_path / "without.csv") == run(["-m", "augur.cli"], workload, tmp_path / "with.csv")
+
+
+def test_the_stand_in_does_not_ask_for_an_executable_stack():
+    """glibc 2.41 and later refuse a library that does, older ones make the stack executable: look at the headers."""
+    lib = _stand_in_libcuda()
+    at, size, count = struct.unpack_from("<Q", lib, 32)[0], *struct.unpack_from("<HH", lib, 54)
+    flags = dict(struct.unpack_from("<II", lib, at + i * size) for i in range(count))  # segment type -> read, write, execute
+    assert flags[0x6474E551] == 6  # GNU_STACK: read and write
